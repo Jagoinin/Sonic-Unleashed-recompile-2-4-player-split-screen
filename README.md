@@ -1,5 +1,7 @@
 # Sonic Unleashed Recompiled: 2–4 Player Split-Screen Co-op
 
+**[⬇ Download the mod (Unleashed-Coop-Mod.zip)](Unleashed-Coop-Mod.zip?raw=1)**: needs your own working Unleashed Recompiled install.
+
 A split-screen co-op mod for [Unleashed Recompiled](https://github.com/hedge-dev/UnleashedRecomp), the PC port of Sonic Unleashed. Up to four players run through stages together on one PC, each with their own controller, their own part of the screen, and their own character.
 
 ## Features
@@ -27,7 +29,7 @@ Characters don't interact with each other's game state: each player has their ow
 
 ## Install
 
-1. Download the latest release from the **Releases** page and unzip it.
+1. Download **[Unleashed-Coop-Mod.zip](Unleashed-Coop-Mod.zip?raw=1)**. On its page, use the download button (or "Download raw file") and unzip it.
 2. Copy everything into your Unleashed Recompiled folder, next to `UnleashedRecomp.exe`.
 3. Run **`1 - Install (run once).bat`**. It builds `UnleashedRecomp_Coop4.exe` from the parts and shows two SHA256 lines, which should match.
 
