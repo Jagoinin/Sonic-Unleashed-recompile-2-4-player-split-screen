@@ -1,0 +1,160 @@
+From b47a17ed2619f532a526c6cbc0617fdcc0fcb8d6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 18:52:03 -0400
+Subject: [PATCH 11/11] Co-op: draw partner characters with the shaders their
+ own game used (fixes wrong materials on Shadow)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/coop/coop.cpp |  4 +--
+ UnleashedRecomp/coop/coop.h   |  1 +
+ UnleashedRecomp/gpu/video.cpp | 56 ++++++++++++++++++++++++++++++-----
+ 3 files changed, 51 insertions(+), 10 deletions(-)
+
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index 8c83c07..c18878e 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -52,7 +52,7 @@ namespace Coop
+     // ---------------------------------------------------------------- shared memory layout
+ 
+     constexpr uint32_t SHARED_MAGIC = 0x434F4F50; // 'COOP'
+-    constexpr uint32_t SHARED_VERSION = 7;
++    constexpr uint32_t SHARED_VERSION = 8;
+     constexpr size_t STAGE_NAME_SIZE = 64;
+     constexpr size_t PAD_PATH_SIZE = 512;
+ 
+@@ -88,7 +88,7 @@ namespace Coop
+         std::call_once(g_sharedOnce, []()
+         {
+ #ifdef _WIN32
+-            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v7");
++            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v8");
+             if (!mapping)
+             {
+                 Log("CreateFileMapping failed (%lu)", GetLastError());
+diff --git a/UnleashedRecomp/coop/coop.h b/UnleashedRecomp/coop/coop.h
+index 542471c..5f99b1c 100644
+--- a/UnleashedRecomp/coop/coop.h
++++ b/UnleashedRecomp/coop/coop.h
+@@ -75,6 +75,7 @@ namespace Coop
+     struct DrawRecord
+     {
+         uint64_t psHash;
++        uint64_t vsHash;                   // Vertex shader the owner drew this piece with.
+         uint32_t startIndex;
+         uint32_t primCount;
+         int32_t baseVertexIndex;
+diff --git a/UnleashedRecomp/gpu/video.cpp b/UnleashedRecomp/gpu/video.cpp
+index f3ee2be..0a9c625 100644
+--- a/UnleashedRecomp/gpu/video.cpp
++++ b/UnleashedRecomp/gpu/video.cpp
+@@ -4897,6 +4897,32 @@ static ankerl::unordered_dense::set<uint64_t> g_coopLocalShadersLastFrame;
+ static uint32_t g_coopFrame = 0;
+ 
+ static GuestVertexDeclaration* CreateVertexDeclaration(GuestVertexElement* vertexElements);
++static ShaderCacheEntry* FindShaderCacheEntry(XXH64_hash_t hash);
++
++// The game's shader object for a recompiled shader, creating it if this game never loaded it
++// (a partner's character can use shader variants our own character never does).
++static GuestShader* CoopGetShader(uint64_t hash, ResourceType type)
++{
++    static Mutex s_mutex;
++
++    if (hash == 0)
++        return nullptr;
++
++    auto entry = FindShaderCacheEntry(hash);
++    if (entry == nullptr)
++        return nullptr;
++
++    std::lock_guard lock(s_mutex);
++
++    if (entry->guestShader == nullptr)
++    {
++        auto shader = g_userHeap.AllocPhysical<GuestShader>(type);
++        shader->shaderCacheEntry = entry;
++        entry->guestShader = shader;
++    }
++
++    return entry->guestShader;
++}
+ 
+ static std::unique_ptr<RenderBuffer> CoopCreateBuffer(const void* data, size_t size, bool isIndexBuffer)
+ {
+@@ -5136,6 +5162,7 @@ static void CoopBeginFrame()
+     }
+ }
+ 
++// pixelShaderHash: the pixel shader in use, replaced by the partner's own when available.
+ static void CoopDrawPartnerMesh(const CoopGpuModel& model, const CoopGpuMesh& mesh, const Coop::DrawRecord& record, uint64_t pixelShaderHash)
+ {
+     if (!mesh.vertexBuffer)
+@@ -5144,6 +5171,19 @@ static void CoopDrawPartnerMesh(const CoopGpuModel& model, const CoopGpuMesh& me
+         return;
+     }
+ 
++    // ---- shaders: the ones the partner's own game drew this piece with.
++    auto savedVertexShader = g_pipelineState.vertexShader;
++    auto savedPixelShader = g_pipelineState.pixelShader;
++
++    if (auto vs = CoopGetShader(record.vsHash, ResourceType::VertexShader))
++        SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexShader, vs);
++
++    if (auto ps = CoopGetShader(record.psHash, ResourceType::PixelShader))
++    {
++        SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.pixelShader, ps);
++        pixelShaderHash = record.psHash;
++    }
++
+     // ---- vertex layout: the partner model's own.
+     auto savedDeclaration = g_pipelineState.vertexDeclaration;
+     auto savedStride = g_pipelineState.vertexStrides[0];
+@@ -5234,6 +5274,8 @@ static void CoopDrawPartnerMesh(const CoopGpuModel& model, const CoopGpuMesh& me
+     g_commandLists[g_frame]->drawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
+ 
+     // ---- restore what the game had bound
++    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexShader, savedVertexShader);
++    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.pixelShader, savedPixelShader);
+     SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexDeclaration, savedDeclaration);
+     SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], savedStride);
+     SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.specConstants, savedSpecConstants);
+@@ -5287,6 +5329,8 @@ static void CoopRecordAndReplay(uint32_t startIndex, uint32_t primCount, int32_t
+     {
+         auto& d = local.draws[local.drawCount++];
+         d.psHash = psHash;
++        d.vsHash = (g_pipelineState.vertexShader != nullptr && g_pipelineState.vertexShader->shaderCacheEntry != nullptr) ?
++            g_pipelineState.vertexShader->shaderCacheEntry->hash : 0;
+         d.startIndex = startIndex;
+         d.primCount = primCount;
+         d.baseVertexIndex = baseVertexIndex;
+@@ -5346,21 +5390,17 @@ static void CoopRecordAndReplay(uint32_t startIndex, uint32_t primCount, int32_t
+         if (partner.model == nullptr)
+             continue;
+ 
+-        // Draw the partner's meshes made with this shader. Meshes whose shader we
+-        // never use ourselves (e.g. Sonic's metal shoes on a Tails screen) are
+-        // drawn with whatever Sonic shader comes first, so they don't go missing.
+-        bool fallbackAllowed = !g_coopLocalShadersLastFrame.empty();
+-
++        // Draw the partner's pieces with the shaders the partner's game used for them,
++        // at our first character draw of the frame (same pass and render targets).
+         for (uint32_t i = 0; i < frame->drawCount; i++)
+         {
+             if (partner.drawn[i] || partner.meshForRecord[i] < 0)
+                 continue;
+ 
+             auto& record = frame->draws[i];
+-            bool sameShader = record.psHash == psHash;
+-            bool fallback = fallbackAllowed && !g_coopLocalShadersLastFrame.contains(record.psHash);
+ 
+-            if (!sameShader && !fallback)
++            // Older partner data without a vertex shader: keep the old rule (same pixel shader only).
++            if (record.vsHash == 0 && record.psHash != psHash)
+                 continue;
+ 
+             partner.drawn[i] = 1;
+-- 
+2.43.0
+

@@ -1,0 +1,124 @@
+From 5907c19a4d89c33bb3aa5bac5cc598949c6d7a6a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 18:15:59 -0400
+Subject: [PATCH 08/11] Co-op models: read +Sonic.ar add-on archives (over
+ Sonic.ar and the game's), rebuild caches from older versions
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/coop/coop.cpp       |  2 +-
+ UnleashedRecomp/coop/coop_model.cpp | 44 ++++++++++++++++++++---------
+ UnleashedRecomp/coop/coop_model.h   |  3 ++
+ 3 files changed, 35 insertions(+), 14 deletions(-)
+
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index 3529bf7..a4c7be5 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -486,7 +486,7 @@ namespace Coop
+             auto cache = ModelCachePath(g_characterName);
+             std::error_code ec;
+ 
+-            bool upToDate = std::filesystem::exists(cache, ec) &&
++            bool upToDate = std::filesystem::exists(cache, ec) && CoopModel::IsCurrent(cache) &&
+                 std::filesystem::last_write_time(cache, ec) >= CoopModel::SourceTime(dirs);
+ 
+             if (upToDate)
+diff --git a/UnleashedRecomp/coop/coop_model.cpp b/UnleashedRecomp/coop/coop_model.cpp
+index be88778..aa9902c 100644
+--- a/UnleashedRecomp/coop/coop_model.cpp
++++ b/UnleashedRecomp/coop/coop_model.cpp
+@@ -167,29 +167,35 @@ namespace CoopModel
+         return s;
+     }
+ 
+-    static std::string PartName(int i)
++    // One archive's parts in a folder: "Sonic.ar.00", "Sonic.ar.01", ... or a single "Sonic.ar".
++    static void AddArchiveParts(const std::filesystem::path& dir, const std::string& name, std::vector<std::filesystem::path>& parts)
+     {
+-        char name[32];
+-        snprintf(name, sizeof(name), "Sonic.ar.%02d", i);
+-        return name;
+-    }
+-
+-    static std::vector<std::filesystem::path> ArchiveParts(const std::filesystem::path& dir)
+-    {
+-        std::vector<std::filesystem::path> parts;
+         std::error_code ec;
++        size_t before = parts.size();
+ 
+         for (int i = 0; i < 100; i++)
+         {
+-            auto part = dir / PartName(i);
++            char suffix[8];
++            snprintf(suffix, sizeof(suffix), ".%02d", i);
++
++            auto part = dir / (name + suffix);
+             if (!std::filesystem::exists(part, ec))
+                 break;
+             parts.push_back(part);
+         }
+ 
+-        if (parts.empty() && std::filesystem::exists(dir / "Sonic.ar", ec))
+-            parts.push_back(dir / "Sonic.ar");
++        if (parts.size() == before && std::filesystem::exists(dir / name, ec))
++            parts.push_back(dir / name);
++    }
+ 
++    // Archives in a folder that can hold the player model, highest priority first:
++    // "+Sonic.ar" (a mod's files added on top of the game's), then "Sonic.ar"
++    // (a mod or the game replacing the whole archive).
++    static std::vector<std::filesystem::path> ArchiveParts(const std::filesystem::path& dir)
++    {
++        std::vector<std::filesystem::path> parts;
++        AddArchiveParts(dir, "+Sonic.ar", parts);
++        AddArchiveParts(dir, "Sonic.ar", parts);
+         return parts;
+     }
+ 
+@@ -493,7 +499,7 @@ namespace CoopModel
+     // ---------------------------------------------------------------- cache file (little-endian)
+ 
+     static constexpr uint32_t CPM2_MAGIC = 0x324D5043; // 'CPM2'
+-    static constexpr uint32_t CPM2_VERSION = 1;
++    static constexpr uint32_t CPM2_VERSION = 2; // 2: reads +Sonic.ar add-on archives
+ 
+     struct Writer
+     {
+@@ -535,6 +541,18 @@ namespace CoopModel
+         }
+     };
+ 
++    bool IsCurrent(const std::filesystem::path& path)
++    {
++        std::ifstream file(path, std::ios::binary);
++        uint8_t header[8]{};
++        if (!file.read(reinterpret_cast<char*>(header), 8))
++            return false;
++
++        uint32_t magic = header[0] | (header[1] << 8) | (header[2] << 16) | (uint32_t(header[3]) << 24);
++        uint32_t version = header[4] | (header[5] << 8) | (header[6] << 16) | (uint32_t(header[7]) << 24);
++        return magic == CPM2_MAGIC && version == CPM2_VERSION;
++    }
++
+     bool Save(const Model& model, const std::filesystem::path& path)
+     {
+         Writer w;
+diff --git a/UnleashedRecomp/coop/coop_model.h b/UnleashedRecomp/coop/coop_model.h
+index 084f24d..9631789 100644
+--- a/UnleashedRecomp/coop/coop_model.h
++++ b/UnleashedRecomp/coop/coop_model.h
+@@ -65,6 +65,9 @@ namespace CoopModel
+     // Newest modification time of the Sonic archives in the first directory that has them.
+     std::filesystem::file_time_type SourceTime(const std::vector<std::filesystem::path>& searchDirs);
+ 
++    // True if the cache file was written by this version of the extractor.
++    bool IsCurrent(const std::filesystem::path& path);
++
+     bool Save(const Model& model, const std::filesystem::path& path);
+     bool Load(const std::filesystem::path& path, Model& model);
+ }
+-- 
+2.43.0
+

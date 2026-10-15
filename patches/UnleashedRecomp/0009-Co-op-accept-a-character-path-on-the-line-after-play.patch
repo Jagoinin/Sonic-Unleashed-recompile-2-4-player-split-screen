@@ -1,0 +1,41 @@
+From c48ac5a67825d0e051de5d276039427ee27dea2f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 18:28:00 -0400
+Subject: [PATCH 09/11] Co-op: accept a character path on the line after
+ playerN =
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/coop/coop.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index a4c7be5..a4ab72b 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -403,7 +403,20 @@ namespace Coop
+             std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(tolower(c)); });
+ 
+             if (name == key)
+-                return Trim(line.substr(eq + 1));
++            {
++                std::string value = Trim(line.substr(eq + 1));
++
++                // Accept the path on the next line too ("player3 =" then the folder below it).
++                std::string next;
++                if (value.empty() && std::getline(file, next))
++                {
++                    next = Trim(next);
++                    if (!next.empty() && next[0] != ';' && next[0] != '#' && next.find('=') == std::string::npos)
++                        value = next;
++                }
++
++                return value;
++            }
+         }
+ 
+         return {};
+-- 
+2.43.0
+

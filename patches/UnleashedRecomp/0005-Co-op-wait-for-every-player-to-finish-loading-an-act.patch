@@ -1,0 +1,229 @@
+From 38799fef0223cb85ea3310ec73d036e897f8693c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 17:17:42 -0400
+Subject: [PATCH 05/11] Co-op: wait for every player to finish loading an
+ action stage before starting it (60 s timeout)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/coop/coop.cpp                | 118 ++++++++++++++++++-
+ UnleashedRecomp/coop/coop.h                  |   7 ++
+ UnleashedRecomp/patches/resident_patches.cpp |  12 ++
+ 3 files changed, 134 insertions(+), 3 deletions(-)
+
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index 2292fb5..23a440e 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -50,7 +50,8 @@ namespace Coop
+     // ---------------------------------------------------------------- shared memory layout
+ 
+     constexpr uint32_t SHARED_MAGIC = 0x434F4F50; // 'COOP'
+-    constexpr uint32_t SHARED_VERSION = 4;
++    constexpr uint32_t SHARED_VERSION = 5;
++    constexpr size_t STAGE_NAME_SIZE = 64;
+     constexpr size_t PAD_PATH_SIZE = 512;
+ 
+     struct Slot
+@@ -59,6 +60,7 @@ namespace Coop
+         std::atomic<uint64_t> heartbeatMs;
+         std::atomic<uint32_t> processId;
+         char padPath[PAD_PATH_SIZE];         // Controller claimed by this player (empty = none). Guarded by SharedBlock::lock.
++        char readyStage[STAGE_NAME_SIZE];    // Stage this player has finished loading (empty while loading / in menus). Guarded by SharedBlock::lock.
+         FrameData frame;
+     };
+ 
+@@ -83,7 +85,7 @@ namespace Coop
+         std::call_once(g_sharedOnce, []()
+         {
+ #ifdef _WIN32
+-            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v4");
++            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v5");
+             if (!mapping)
+             {
+                 Log("CreateFileMapping failed (%lu)", GetLastError());
+@@ -132,7 +134,7 @@ namespace Coop
+                 // A crashed instance could leave the lock held. Steal it after a while.
+                 if (NowMs() - start > 500)
+                 {
+-                    g_shared->lock.store(1, std::memory_order_acquire);
++                    g_shared->lock.store(1, std::memory_order_seq_cst);
+                     break;
+                 }
+ 
+@@ -290,6 +292,116 @@ namespace Coop
+         return true;
+     }
+ 
++    // ---------------------------------------------------------------- loading sync
++
++    constexpr uint64_t LOAD_SYNC_TIMEOUT_MS = 60000;
++
++    static bool g_loadSession = false;   // A loading screen is up.
++    static bool g_sawGameLoading = false;// The game has started loading resources during this screen.
++    static bool g_loadSynced = false;    // Already synced for this screen.
++    static std::thread::id g_mainThreadId = std::this_thread::get_id();
++
++    static void SetReadyStage(const char* stageName)
++    {
++        if (!g_shared)
++            return;
++
++        SharedLock lock;
++        auto& local = g_shared->slots[LocalIndex()];
++        strncpy(local.readyStage, stageName ? stageName : "", STAGE_NAME_SIZE - 1);
++        local.readyStage[STAGE_NAME_SIZE - 1] = '\0';
++    }
++
++    // Only action stages and bosses wait for everyone. Towns, events and menus load on their own.
++    static bool IsSyncedStage(const std::string& name)
++    {
++        return name.rfind("Act", 0) == 0 || name.rfind("Boss", 0) == 0 || name.rfind("ExStage", 0) == 0;
++    }
++
++    void OnLoadingStarted()
++    {
++        if (!IsActive())
++            return;
++
++        g_loadSession = true;
++        g_sawGameLoading = false;
++        g_loadSynced = false;
++        SetReadyStage("");
++    }
++
++    void OnLoadingUpdate(bool gameLoading, bool screenActive, const char* stageName)
++    {
++        if (!IsActive() || !g_loadSession)
++            return;
++
++        if (!screenActive)
++        {
++            g_loadSession = false;
++            return;
++        }
++
++        if (gameLoading)
++        {
++            g_sawGameLoading = true;
++            return;
++        }
++
++        if (!g_sawGameLoading || g_loadSynced)
++            return;
++
++        g_loadSynced = true;
++
++        std::string stage = stageName ? stageName : "";
++        SetReadyStage(stage.c_str());
++        Log("Finished loading stage '%s'", stage.c_str());
++
++        if (!g_shared || !IsSyncedStage(stage))
++            return;
++
++        bool mainThread = std::this_thread::get_id() == g_mainThreadId;
++        Log("Waiting for the other players (main thread: %s)", mainThread ? "yes" : "no");
++
++        auto start = NowMs();
++
++        while (true)
++        {
++            std::string waitingFor;
++
++            {
++                SharedLock lock;
++
++                for (int i = 0; i < MAX_PLAYERS; i++)
++                {
++                    if (i == LocalIndex() || !IsSlotAlive(i))
++                        continue;
++
++                    if (stage != g_shared->slots[i].readyStage)
++                        waitingFor += fmt::format(" P{}", i + 1);
++                }
++            }
++
++            uint64_t elapsed = NowMs() - start;
++
++            if (waitingFor.empty())
++            {
++                Log("Starting '%s' after %llu ms (everyone is ready)", stage.c_str(), (unsigned long long)elapsed);
++                break;
++            }
++
++            if (elapsed > LOAD_SYNC_TIMEOUT_MS)
++            {
++                Log("Starting '%s' without%s (gave up after %llu ms)", stage.c_str(), waitingFor.c_str(), (unsigned long long)elapsed);
++                break;
++            }
++
++            // Keep the window responding while we wait.
++            if (mainThread)
++                SDL_PumpEvents();
++
++            std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++    }
++
+     // ---------------------------------------------------------------- startup
+ 
+     void ParseArgs(int argc, char* argv[])
+diff --git a/UnleashedRecomp/coop/coop.h b/UnleashedRecomp/coop/coop.h
+index 49357ce..e90e2d8 100644
+--- a/UnleashedRecomp/coop/coop.h
++++ b/UnleashedRecomp/coop/coop.h
+@@ -41,6 +41,13 @@ namespace Coop
+     bool OwnsController(int ordinal, const char* path, bool buttonPressed);
+     bool HasRememberedController();
+ 
++    // ---- Loading sync ----
++
++    // Called from the game's loading screen hooks (main thread).
++    void OnLoadingStarted();
++    // gameLoading: the game is still loading resources. screenActive: the loading screen is still up.
++    void OnLoadingUpdate(bool gameLoading, bool screenActive, const char* stageName);
++
+     // ---- Shared draw records ----
+ 
+     constexpr uint32_t MAX_DRAWS = 128;
+diff --git a/UnleashedRecomp/patches/resident_patches.cpp b/UnleashedRecomp/patches/resident_patches.cpp
+index 2741d0e..7b4abef 100644
+--- a/UnleashedRecomp/patches/resident_patches.cpp
++++ b/UnleashedRecomp/patches/resident_patches.cpp
+@@ -5,6 +5,7 @@
+ #include <user/persistent_storage_manager.h>
+ #include <user/config.h>
+ #include <app.h>
++#include <coop/coop.h>
+ 
+ // SWA::Message::MsgRequestStartLoading::Impl
+ PPC_FUNC_IMPL(__imp__sub_824DCF38);
+@@ -13,6 +14,7 @@ PPC_FUNC(sub_824DCF38)
+     auto pLoading = (SWA::CLoading*)g_memory.Translate(ctx.r3.u32);
+ 
+     App::s_isLoading = true;
++    Coop::OnLoadingStarted();
+ 
+     if (ctx.r4.u32 == SWA::eLoadingDisplayType_WerehogMovie)
+     {
+@@ -75,6 +77,16 @@ PPC_FUNC(sub_824DAB60)
+ 
+     if (!pLoading->m_LoadingDisplayType)
+         App::s_isLoading = false;
++
++    if (Coop::IsActive())
++    {
++        const char* stageName = nullptr;
++
++        if (auto pGameDocument = SWA::CGameDocument::GetInstance())
++            stageName = pGameDocument->m_pMember->m_StageName.c_str();
++
++        Coop::OnLoadingUpdate(*SWA::SGlobals::ms_IsLoading, pLoading->m_LoadingDisplayType != 0, stageName);
++    }
+ }
+ 
+ // Load voice language files.
+-- 
+2.43.0
+

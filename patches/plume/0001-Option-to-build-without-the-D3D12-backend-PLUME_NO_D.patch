@@ -1,0 +1,27 @@
+From 062348051fb7027111d302207bad006c5f8fa29a Mon Sep 17 00:00:00 2001
+From: Claude <claude@anthropic.com>
+Date: Sun, 11 Oct 2026 11:49:37 -0400
+Subject: [PATCH] Option to build without the D3D12 backend (PLUME_NO_D3D12)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GoUV7kt7qyeHJbc5tXho3j
+---
+ CMakeLists.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6a7645a..0cd83f9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -57,7 +57,7 @@ if(APPLE)
+         plume_apple.mm
+         plume_apple.h
+     )
+-elseif(WIN32)
++elseif(WIN32 AND NOT PLUME_NO_D3D12)
+     list(APPEND PLUME_SOURCES
+         plume_d3d12.cpp
+         plume_d3d12.h
+-- 
+2.43.0
+

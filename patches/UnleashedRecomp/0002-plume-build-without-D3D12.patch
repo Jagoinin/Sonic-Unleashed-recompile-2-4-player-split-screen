@@ -1,0 +1,21 @@
+From 91819ed442a4d20cda717c85f6bf9c4cbda662d1 Mon Sep 17 00:00:00 2001
+From: Claude <claude@anthropic.com>
+Date: Sun, 11 Oct 2026 11:49:37 -0400
+Subject: [PATCH 02/11] plume: build without D3D12
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GoUV7kt7qyeHJbc5tXho3j
+---
+ thirdparty/plume | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/thirdparty/plume b/thirdparty/plume
+index 1192686..0623480 160000
+--- a/thirdparty/plume
++++ b/thirdparty/plume
+@@ -1 +1 @@
+-Subproject commit 11926860e878e68626ea99ec88562ce2b8badc4f
++Subproject commit 062348051fb7027111d302207bad006c5f8fa29a
+-- 
+2.43.0
+

@@ -1,0 +1,279 @@
+From 15c8d972112e48665c71b152cd309bd351611623 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 18:39:21 -0400
+Subject: [PATCH 10/11] Co-op: draw partner models with their own vertex
+ layout; match draws by vertex count when index counts differ; log unmatched
+ draws
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/coop/coop.cpp |  15 ++++-
+ UnleashedRecomp/coop/coop.h   |   2 +
+ UnleashedRecomp/gpu/video.cpp | 119 ++++++++++++++++++++++++++++++----
+ 3 files changed, 123 insertions(+), 13 deletions(-)
+
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index a4ab72b..8c83c07 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -52,7 +52,7 @@ namespace Coop
+     // ---------------------------------------------------------------- shared memory layout
+ 
+     constexpr uint32_t SHARED_MAGIC = 0x434F4F50; // 'COOP'
+-    constexpr uint32_t SHARED_VERSION = 6;
++    constexpr uint32_t SHARED_VERSION = 7;
+     constexpr size_t STAGE_NAME_SIZE = 64;
+     constexpr size_t PAD_PATH_SIZE = 512;
+ 
+@@ -88,7 +88,7 @@ namespace Coop
+         std::call_once(g_sharedOnce, []()
+         {
+ #ifdef _WIN32
+-            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v6");
++            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v7");
+             if (!mapping)
+             {
+                 Log("CreateFileMapping failed (%lu)", GetLastError());
+@@ -988,6 +988,17 @@ namespace Coop
+             Log("frame %u: local Sonic draws %u, partners connected %d, replayed %u, unmatched %u",
+                 g_frameCounter, g_localFrame.drawCount, ConnectedPartnerCount(), g_statReplayed, g_statUnmatched);
+ 
++            // The first few times we have draws, list them (index count / vertex count / vertex size) for troubleshooting.
++            static int s_listed = 0;
++            if (g_localFrame.drawCount > 0 && s_listed < 3)
++            {
++                s_listed++;
++                std::string list;
++                for (uint32_t i = 0; i < g_localFrame.drawCount; i++)
++                    list += fmt::format(" {}/{}/{}", g_localFrame.draws[i].primCount, g_localFrame.draws[i].vertexCount, g_localFrame.draws[i].stride);
++                Log("  local draws (indices/vertices/size):%s", list.c_str());
++            }
++
+             g_statReplayed = 0;
+             g_statUnmatched = 0;
+         }
+diff --git a/UnleashedRecomp/coop/coop.h b/UnleashedRecomp/coop/coop.h
+index 1a6d663..542471c 100644
+--- a/UnleashedRecomp/coop/coop.h
++++ b/UnleashedRecomp/coop/coop.h
+@@ -79,6 +79,8 @@ namespace Coop
+         uint32_t primCount;
+         int32_t baseVertexIndex;
+         uint32_t occurrence;
++        uint32_t vertexCount;              // Vertices in the bound vertex buffer (0 if unknown).
++        uint32_t stride;
+         uint32_t world[WORLD_WORDS];       // Raw guest (big-endian) words.
+         uint32_t palette[PALETTE_WORDS];   // Raw guest (big-endian) words.
+     };
+diff --git a/UnleashedRecomp/gpu/video.cpp b/UnleashedRecomp/gpu/video.cpp
+index 1f80195..f3ee2be 100644
+--- a/UnleashedRecomp/gpu/video.cpp
++++ b/UnleashedRecomp/gpu/video.cpp
+@@ -4855,7 +4855,9 @@ struct CoopGpuMesh
+     uint32_t vertexBufferSize = 0;
+     uint32_t indexBufferSize = 0;
+     uint32_t indexCount = 0;
++    uint32_t vertexCount = 0;
+     uint32_t stride = 0;
++    GuestVertexDeclaration* declaration = nullptr; // The partner model's own vertex layout.
+     std::vector<std::pair<std::string, int32_t>> textures; // (type, model texture index)
+ };
+ 
+@@ -4865,6 +4867,7 @@ struct CoopGpuModel
+     std::vector<CoopGpuMesh> meshes;
+     std::vector<std::unique_ptr<GuestTexture>> textures;
+     ankerl::unordered_dense::map<uint32_t, std::vector<uint32_t>> meshesByIndexCount;
++    ankerl::unordered_dense::map<uint32_t, std::vector<uint32_t>> meshesByVertexCount;
+ };
+ 
+ struct CoopModelSlot
+@@ -4878,6 +4881,7 @@ struct CoopModelSlot
+ 
+ struct CoopPartnerState
+ {
++    int unmatchedReports = 0;
+     std::string character;
+     bool sameCharacter = true;
+     CoopGpuModel* model = nullptr;
+@@ -4892,6 +4896,8 @@ static ankerl::unordered_dense::set<uint64_t> g_coopLocalShaders;
+ static ankerl::unordered_dense::set<uint64_t> g_coopLocalShadersLastFrame;
+ static uint32_t g_coopFrame = 0;
+ 
++static GuestVertexDeclaration* CreateVertexDeclaration(GuestVertexElement* vertexElements);
++
+ static std::unique_ptr<RenderBuffer> CoopCreateBuffer(const void* data, size_t size, bool isIndexBuffer)
+ {
+     auto desc = isIndexBuffer ?
+@@ -4954,14 +4960,46 @@ static std::unique_ptr<CoopGpuModel> CoopCreateGpuModel(const CoopModel::Model&
+         gpu.vertexBuffer = CoopCreateBuffer(vertices.data(), gpu.vertexBufferSize, false);
+         gpu.indexBuffer = CoopCreateBuffer(mesh.indices.data(), gpu.indexBufferSize, true);
+         gpu.indexCount = uint32_t(mesh.indices.size());
++        gpu.vertexCount = mesh.vertexCount;
+         gpu.stride = mesh.vertexSize;
+ 
++        // The partner model's own vertex layout, so models stored differently from ours still draw right.
++        if (!mesh.elements.empty())
++        {
++            std::vector<GuestVertexElement> elements(mesh.elements.size() + 1);
++            for (size_t i = 0; i < mesh.elements.size(); i++)
++            {
++                auto& e = elements[i];
++                e.stream = 0;
++                e.offset = mesh.elements[i].offset;
++                e.type = mesh.elements[i].type;
++                e.method = 0;
++                e.usage = mesh.elements[i].usage;
++                e.usageIndex = mesh.elements[i].usageIndex;
++                e.padding = 0;
++            }
++
++            auto& end = elements.back();
++            end.stream = 0xFF;
++            end.offset = 0;
++            end.type = D3DDECLTYPE_UNUSED;
++            end.method = 0;
++            end.usage = 0;
++            end.usageIndex = 0;
++            end.padding = 0;
++
++            gpu.declaration = CreateVertexDeclaration(elements.data());
++        }
++
+         for (auto& texture : mesh.textures)
+             gpu.textures.emplace_back(texture.type, texture.texture);
+ 
+-        model->meshesByIndexCount[gpu.indexCount].push_back(uint32_t(model->meshes.size() - 1));
++        uint32_t meshIndex = uint32_t(model->meshes.size() - 1);
++        model->meshesByIndexCount[gpu.indexCount].push_back(meshIndex);
++        model->meshesByVertexCount[gpu.vertexCount].push_back(meshIndex);
+ 
+-        Coop::Log("  partner mesh %-22s indices %5u vertices %5u textures %zu", mesh.material.c_str(), gpu.indexCount, mesh.vertexCount, gpu.textures.size());
++        Coop::Log("  partner mesh %-22s indices %5u vertices %5u size %3u layout %zu textures %zu", mesh.material.c_str(),
++            gpu.indexCount, mesh.vertexCount, mesh.vertexSize, mesh.elements.size(), gpu.textures.size());
+     }
+ 
+     Coop::Log("Loaded partner model '%s': %zu meshes, %zu textures", model->name.c_str(), model->meshes.size(), model->textures.size());
+@@ -5055,30 +5093,80 @@ static void CoopBeginFrame()
+         partner.meshForRecord.assign(frame.drawCount, -1);
+         partner.drawn.assign(frame.drawCount, 0);
+ 
+-        ankerl::unordered_dense::map<uint32_t, uint32_t> seen;
++        // Match by index count first, then by vertex count (for models the game draws with different index counts).
++        ankerl::unordered_dense::map<uint32_t, uint32_t> seenByIndices;
++        ankerl::unordered_dense::map<uint32_t, uint32_t> seenByVertices;
++        std::string unmatched;
+ 
+         for (uint32_t i = 0; i < frame.drawCount; i++)
+         {
+-            auto found = partner.model->meshesByIndexCount.find(frame.draws[i].primCount);
+-            if (found == partner.model->meshesByIndexCount.end())
+-                continue;
++            auto& record = frame.draws[i];
+ 
+-            uint32_t nth = seen[frame.draws[i].primCount]++;
+-            if (nth < found->second.size())
+-                partner.meshForRecord[i] = int32_t(found->second[nth]);
++            auto byIndices = partner.model->meshesByIndexCount.find(record.primCount);
++            if (byIndices != partner.model->meshesByIndexCount.end())
++            {
++                uint32_t nth = seenByIndices[record.primCount]++;
++                if (nth < byIndices->second.size())
++                {
++                    partner.meshForRecord[i] = int32_t(byIndices->second[nth]);
++                    continue;
++                }
++            }
++
++            auto byVertices = partner.model->meshesByVertexCount.find(record.vertexCount);
++            if (record.vertexCount != 0 && byVertices != partner.model->meshesByVertexCount.end())
++            {
++                uint32_t nth = seenByVertices[record.vertexCount]++;
++                if (nth < byVertices->second.size())
++                {
++                    partner.meshForRecord[i] = int32_t(byVertices->second[nth]);
++                    continue;
++                }
++            }
++
++            unmatched += fmt::format(" {}/{}/{}", record.primCount, record.vertexCount, record.stride);
++        }
++
++        if (!unmatched.empty() && partner.unmatchedReports < 3 && (g_coopFrame % 600) == 0)
++        {
++            partner.unmatchedReports++;
++            Coop::Log("Player %d ('%s'): %u draws, these match no part of the model (indices/vertices/size):%s",
++                slot + 1, partner.character.c_str(), frame.drawCount, unmatched.c_str());
+         }
+     }
+ }
+ 
+ static void CoopDrawPartnerMesh(const CoopGpuModel& model, const CoopGpuMesh& mesh, const Coop::DrawRecord& record, uint64_t pixelShaderHash)
+ {
+-    // Only draw meshes that use the same vertex layout size as the draw in progress.
+-    if (!mesh.vertexBuffer || mesh.stride != g_inputSlots[0].stride)
++    if (!mesh.vertexBuffer)
+     {
+         Coop::g_statUnmatched++;
+         return;
+     }
+ 
++    // ---- vertex layout: the partner model's own.
++    auto savedDeclaration = g_pipelineState.vertexDeclaration;
++    auto savedStride = g_pipelineState.vertexStrides[0];
++    auto savedSpecConstants = g_pipelineState.specConstants;
++    auto savedSwappedTexcoords = g_sharedConstants.swappedTexcoords;
++    auto savedSlotStride = g_inputSlots[0].stride;
++
++    if (mesh.declaration != nullptr)
++    {
++        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.swappedTexcoords, mesh.declaration->swappedTexcoords);
++
++        uint32_t specConstants = g_pipelineState.specConstants;
++        if (mesh.declaration->hasR11G11B10Normal)
++            specConstants |= SPEC_CONSTANT_R11G11B10_NORMAL;
++        else
++            specConstants &= ~SPEC_CONSTANT_R11G11B10_NORMAL;
++
++        SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.specConstants, specConstants);
++        SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexDeclaration, mesh.declaration);
++    }
++
++    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], uint8_t(mesh.stride));
++
+     // ---- textures: put the partner's texture of each type into the slot this shader reads it from.
+     struct SavedTexture { uint8_t reg; uint32_t t2d, t3d, cube; };
+     SavedTexture savedTextures[8];
+@@ -5128,6 +5216,7 @@ static void CoopDrawPartnerMesh(const CoopGpuModel& model, const CoopGpuMesh& me
+ 
+     g_vertexBufferViews[0].buffer = mesh.vertexBuffer->at(0);
+     g_vertexBufferViews[0].size = mesh.vertexBufferSize;
++    g_inputSlots[0].stride = mesh.stride;
+     g_dirtyStates.vertexStreamFirst = std::min<uint8_t>(g_dirtyStates.vertexStreamFirst, 0);
+     g_dirtyStates.vertexStreamLast = std::max<uint8_t>(g_dirtyStates.vertexStreamLast, 0);
+ 
+@@ -5145,6 +5234,12 @@ static void CoopDrawPartnerMesh(const CoopGpuModel& model, const CoopGpuMesh& me
+     g_commandLists[g_frame]->drawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
+ 
+     // ---- restore what the game had bound
++    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexDeclaration, savedDeclaration);
++    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexStrides[0], savedStride);
++    SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.specConstants, savedSpecConstants);
++    SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.swappedTexcoords, savedSwappedTexcoords);
++    g_inputSlots[0].stride = savedSlotStride;
++
+     g_vertexBufferViews[0] = savedVertexBuffer;
+     g_dirtyStates.vertexStreamFirst = std::min<uint8_t>(g_dirtyStates.vertexStreamFirst, 0);
+     g_dirtyStates.vertexStreamLast = std::max<uint8_t>(g_dirtyStates.vertexStreamLast, 0);
+@@ -5196,6 +5291,8 @@ static void CoopRecordAndReplay(uint32_t startIndex, uint32_t primCount, int32_t
+         d.primCount = primCount;
+         d.baseVertexIndex = baseVertexIndex;
+         d.occurrence = occurrence;
++        d.stride = g_inputSlots[0].stride;
++        d.vertexCount = d.stride != 0 ? g_vertexBufferViews[0].size / d.stride : 0;
+         memcpy(d.world, worldConstants, sizeof(d.world));
+         memcpy(d.palette, paletteConstants, sizeof(d.palette));
+         Coop::g_statRecorded++;
+-- 
+2.43.0
+

@@ -1,0 +1,1744 @@
+From 695a6d96f136308f3a1c58a40b004194e82f67b6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 17:47:51 -0400
+Subject: [PATCH 06/11] Co-op: each player picks a character in
+ coop_players.ini; models are pulled from the mod into coop_models and drawn
+ on the other screens
+
+- Per-player character mod loaded on top of the normal mod list
+- SonicRoot.model + materials/textures extracted from Sonic.ar (retail archives decompressed) into coop_models/<name>.cpm2
+- Character name shared between games; partners with a different character are drawn with their own meshes, textures (mapped to each shader's sampler slots) and bone matrices
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/CMakeLists.txt      |   5 +
+ UnleashedRecomp/coop/coop.cpp       | 220 ++++++++-
+ UnleashedRecomp/coop/coop.h         |  16 +
+ UnleashedRecomp/coop/coop_model.cpp | 677 ++++++++++++++++++++++++++++
+ UnleashedRecomp/coop/coop_model.h   |  70 +++
+ UnleashedRecomp/gpu/video.cpp       | 491 ++++++++++++++++++--
+ UnleashedRecomp/main.cpp            |   1 +
+ UnleashedRecomp/mod/mod_loader.cpp  |  21 +-
+ 8 files changed, 1471 insertions(+), 30 deletions(-)
+ create mode 100644 UnleashedRecomp/coop/coop_model.cpp
+ create mode 100644 UnleashedRecomp/coop/coop_model.h
+
+diff --git a/UnleashedRecomp/CMakeLists.txt b/UnleashedRecomp/CMakeLists.txt
+index 769b9c5..250ccb0 100644
+--- a/UnleashedRecomp/CMakeLists.txt
++++ b/UnleashedRecomp/CMakeLists.txt
+@@ -194,6 +194,7 @@ set(UNLEASHED_RECOMP_MOD_CXX_SOURCES
+ 
+ set(UNLEASHED_RECOMP_COOP_CXX_SOURCES
+     "coop/coop.cpp"
++    "coop/coop_model.cpp"
+ )
+ 
+ set(UNLEASHED_RECOMP_THIRDPARTY_SOURCES
+@@ -431,6 +432,10 @@ endif()
+ 
+ target_precompile_headers(UnleashedRecomp PUBLIC ${UNLEASHED_RECOMP_PRECOMPILED_HEADERS})
+ 
++# The co-op model reader decompresses retail archives with the same LZX decoder XenonUtils uses.
++set_source_files_properties("coop/coop_model.cpp" PROPERTIES
++    INCLUDE_DIRECTORIES "${UNLEASHED_RECOMP_TOOLS_ROOT}/XenonRecomp/thirdparty/libmspack/libmspack/mspack")
++
+ function(compile_shader FILE_PATH TARGET_NAME)
+     set(FILE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shader/${FILE_PATH}.hlsl)
+     cmake_path(GET FILE_PATH STEM VARIABLE_NAME)
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index 23a440e..4c44185 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -1,5 +1,7 @@
+ #include <stdafx.h>
+ #include "coop.h"
++#include "coop_model.h"
++#include <mod/ini_file.h>
+ #include <user/config.h>
+ #include <user/paths.h>
+ #include <os/process.h>
+@@ -50,7 +52,7 @@ namespace Coop
+     // ---------------------------------------------------------------- shared memory layout
+ 
+     constexpr uint32_t SHARED_MAGIC = 0x434F4F50; // 'COOP'
+-    constexpr uint32_t SHARED_VERSION = 5;
++    constexpr uint32_t SHARED_VERSION = 6;
+     constexpr size_t STAGE_NAME_SIZE = 64;
+     constexpr size_t PAD_PATH_SIZE = 512;
+ 
+@@ -61,6 +63,7 @@ namespace Coop
+         std::atomic<uint32_t> processId;
+         char padPath[PAD_PATH_SIZE];         // Controller claimed by this player (empty = none). Guarded by SharedBlock::lock.
+         char readyStage[STAGE_NAME_SIZE];    // Stage this player has finished loading (empty while loading / in menus). Guarded by SharedBlock::lock.
++        char character[STAGE_NAME_SIZE];     // Character this player shows, set once its model file is ready. Guarded by SharedBlock::lock.
+         FrameData frame;
+     };
+ 
+@@ -85,7 +88,7 @@ namespace Coop
+         std::call_once(g_sharedOnce, []()
+         {
+ #ifdef _WIN32
+-            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v5");
++            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v6");
+             if (!mapping)
+             {
+                 Log("CreateFileMapping failed (%lu)", GetLastError());
+@@ -110,6 +113,7 @@ namespace Coop
+             auto& local = block->slots[LocalIndex()];
+             local.processId.store(GetCurrentProcessId(), std::memory_order_release);
+             local.heartbeatMs.store(0, std::memory_order_release);
++            local.character[0] = '\0';
+ 
+             g_shared = block;
+             Log("Shared memory %s (%zu bytes)", existed ? "opened" : "created", sizeof(SharedBlock));
+@@ -292,6 +296,203 @@ namespace Coop
+         return true;
+     }
+ 
++    // ---------------------------------------------------------------- characters
++
++    static std::string g_characterName = "sonic";
++    static std::vector<std::filesystem::path> g_characterModDirs;
++    static std::string g_characterArg;   // --character
++    static std::string g_modArg;         // --mod
++
++    const std::string& LocalCharacter()
++    {
++        return g_characterName;
++    }
++
++    const std::vector<std::filesystem::path>& CharacterModDirs()
++    {
++        return g_characterModDirs;
++    }
++
++    std::filesystem::path ModelCachePath(const std::string& character)
++    {
++        return os::process::GetExecutableRoot() / "coop_models" / (character + ".cpm2");
++    }
++
++    static std::string Trim(std::string s)
++    {
++        while (!s.empty() && (isspace((unsigned char)s.back()) || s.back() == '"'))
++            s.pop_back();
++        size_t start = 0;
++        while (start < s.size() && (isspace((unsigned char)s[start]) || s[start] == '"'))
++            start++;
++        return s.substr(start);
++    }
++
++    // Lowercase letters, digits and underscores only, so it works as a file name everywhere.
++    static std::string MakeCharacterName(const std::string& text)
++    {
++        std::string name;
++        for (unsigned char c : text)
++        {
++            if (isalnum(c))
++                name.push_back(char(tolower(c)));
++            else if (!name.empty() && name.back() != '_')
++                name.push_back('_');
++        }
++        while (!name.empty() && name.back() == '_')
++            name.pop_back();
++        if (name.size() > STAGE_NAME_SIZE - 8)
++            name.resize(STAGE_NAME_SIZE - 8);
++        return name.empty() ? "custom" : name;
++    }
++
++    // coop_players.ini: one line per player, "playerN = sonic" or "playerN = <mod folder>".
++    static std::string ReadPlayersIni(int player)
++    {
++        std::ifstream file(os::process::GetExecutableRoot() / "coop_players.ini");
++        std::string line;
++        std::string key = fmt::format("player{}", player);
++
++        while (std::getline(file, line))
++        {
++            line = Trim(line);
++            if (line.empty() || line[0] == ';' || line[0] == '#')
++                continue;
++
++            auto eq = line.find('=');
++            if (eq == std::string::npos)
++                continue;
++
++            std::string name = Trim(line.substr(0, eq));
++            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(tolower(c)); });
++
++            if (name == key)
++                return Trim(line.substr(eq + 1));
++        }
++
++        return {};
++    }
++
++    static void SetupCharacter()
++    {
++        std::string value = !g_modArg.empty() ? g_modArg : ReadPlayersIni(g_player);
++        std::string lower = value;
++        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(tolower(c)); });
++
++        if (value.empty() || lower == "sonic" || lower == "none" || lower == "default")
++        {
++            g_characterName = "sonic";
++        }
++        else
++        {
++            std::filesystem::path folder = std::u8string_view((const char8_t*)value.c_str());
++            std::error_code ec;
++
++            // Accept the mod.ini itself as well as its folder.
++            if (std::filesystem::is_regular_file(folder, ec))
++                folder = folder.parent_path();
++
++            IniFile modIni;
++            if (!std::filesystem::is_directory(folder, ec) || !modIni.read(folder / "mod.ini"))
++            {
++                Log("Character mod for player %d not found: %s (playing as Sonic)", g_player, value.c_str());
++                g_characterName = "sonic";
++            }
++            else
++            {
++                size_t count = modIni.get<size_t>("Main", "IncludeDirCount", 0);
++                for (size_t i = 0; i < count; i++)
++                {
++                    std::string dir = modIni.getString("Main", fmt::format("IncludeDir{}", i), "");
++                    if (dir.empty())
++                        continue;
++                    std::replace(dir.begin(), dir.end(), '\\', '/');
++                    g_characterModDirs.push_back(folder / std::u8string_view((const char8_t*)dir.c_str()));
++                }
++
++                if (g_characterModDirs.empty())
++                    g_characterModDirs.push_back(folder);
++
++                std::string title = modIni.getString("Desc", "Title", modIni.getString("Details", "Title", ""));
++                g_characterName = MakeCharacterName(title.empty() ? folder.filename().string() : title);
++
++                Log("Character mod: %s", folder.string().c_str());
++            }
++        }
++
++        if (!g_characterArg.empty())
++            g_characterName = MakeCharacterName(g_characterArg);
++
++        Log("Character: %s", g_characterName.c_str());
++    }
++
++    static void PublishCharacter()
++    {
++        if (!g_shared)
++            return;
++
++        SharedLock lock;
++        auto& local = g_shared->slots[LocalIndex()];
++        strncpy(local.character, g_characterName.c_str(), STAGE_NAME_SIZE - 1);
++        local.character[STAGE_NAME_SIZE - 1] = '\0';
++    }
++
++    void StartCharacterSetup()
++    {
++        if (!IsActive())
++            return;
++
++        std::thread([]()
++        {
++            std::vector<std::filesystem::path> dirs = g_characterModDirs;
++            dirs.push_back(os::process::GetExecutableRoot() / "game");
++
++            auto cache = ModelCachePath(g_characterName);
++            std::error_code ec;
++
++            bool upToDate = std::filesystem::exists(cache, ec) &&
++                std::filesystem::last_write_time(cache, ec) >= CoopModel::SourceTime(dirs);
++
++            if (upToDate)
++            {
++                Log("Model for '%s' is already in coop_models", g_characterName.c_str());
++            }
++            else
++            {
++                CoopModel::Model model;
++                std::string error;
++                auto start = NowMs();
++
++                if (CoopModel::Extract(dirs, model, error))
++                {
++                    model.name = g_characterName;
++
++                    if (CoopModel::Save(model, cache) || std::filesystem::exists(cache, ec))
++                        Log("Saved model for '%s': %zu meshes, %zu textures (%llu ms)", g_characterName.c_str(),
++                            model.meshes.size(), model.textures.size(), (unsigned long long)(NowMs() - start));
++                    else
++                        Log("Could not write %s", cache.string().c_str());
++                }
++                else
++                {
++                    Log("Could not get the model for '%s': %s. Other players will not see this character.", g_characterName.c_str(), error.c_str());
++                }
++            }
++
++            PublishCharacter();
++        }).detach();
++    }
++
++    std::string PartnerCharacter(int slot)
++    {
++        if (!g_shared || slot < 0 || slot >= MAX_PLAYERS || slot == LocalIndex())
++            return {};
++
++        SharedLock lock;
++        auto& other = g_shared->slots[slot];
++        return std::string(other.character, strnlen(other.character, STAGE_NAME_SIZE));
++    }
++
+     // ---------------------------------------------------------------- loading sync
+ 
+     constexpr uint64_t LOAD_SYNC_TIMEOUT_MS = 60000;
+@@ -444,6 +645,16 @@ namespace Coop
+                 if (auto v = next())
+                     g_display = std::max(0, atoi(v));
+             }
++            else if (strcmp(argv[i], "--character") == 0)
++            {
++                if (auto v = next())
++                    g_characterArg = v;
++            }
++            else if (strcmp(argv[i], "--mod") == 0)
++            {
++                if (auto v = next())
++                    g_modArg = v;
++            }
+             else if (strcmp(argv[i], "--no-partner") == 0)
+             {
+                 g_noPartner = true;
+@@ -490,6 +701,7 @@ namespace Coop
+             g_slot = g_player - 1;
+ 
+         EnsureShared();
++        SetupCharacter();
+ 
+         if (!g_padForced)
+         {
+@@ -530,6 +742,10 @@ namespace Coop
+         if (std::filesystem::exists(parent / "config.toml"))
+             std::filesystem::copy_file(parent / "config.toml", own / "config.toml", std::filesystem::copy_options::overwrite_existing, ec);
+ 
++        // Same mod manager setup (the global mod list) as player 1.
++        if (std::filesystem::exists(parent / "cpkredir.ini"))
++            std::filesystem::copy_file(parent / "cpkredir.ini", own / "cpkredir.ini", std::filesystem::copy_options::overwrite_existing, ec);
++
+         if (std::filesystem::exists(parent / "save"))
+         {
+             for (auto& entry : std::filesystem::directory_iterator(parent / "save", ec))
+diff --git a/UnleashedRecomp/coop/coop.h b/UnleashedRecomp/coop/coop.h
+index e90e2d8..1a6d663 100644
+--- a/UnleashedRecomp/coop/coop.h
++++ b/UnleashedRecomp/coop/coop.h
+@@ -10,6 +10,9 @@
+ // all partner Sonics appear in its world.
+ 
+ #include <cstdint>
++#include <filesystem>
++#include <string>
++#include <vector>
+ 
+ namespace Coop
+ {
+@@ -41,6 +44,19 @@ namespace Coop
+     bool OwnsController(int ordinal, const char* path, bool buttonPressed);
+     bool HasRememberedController();
+ 
++    // ---- Characters ----
++
++    // Name of this player's character ("sonic", or one made from the mod's title).
++    const std::string& LocalCharacter();
++    // Folders of this player's character mod, highest priority first (empty for plain Sonic).
++    const std::vector<std::filesystem::path>& CharacterModDirs();
++    // Pulls this player's model into coop_models/<character>.cpm2 in the background,
++    // then tells the other players which character this is.
++    void StartCharacterSetup();
++    // Character shown by another player (empty if unknown / not connected yet).
++    std::string PartnerCharacter(int slot);
++    std::filesystem::path ModelCachePath(const std::string& character);
++
+     // ---- Loading sync ----
+ 
+     // Called from the game's loading screen hooks (main thread).
+diff --git a/UnleashedRecomp/coop/coop_model.cpp b/UnleashedRecomp/coop/coop_model.cpp
+new file mode 100644
+index 0000000..be88778
+--- /dev/null
++++ b/UnleashedRecomp/coop/coop_model.cpp
+@@ -0,0 +1,677 @@
++#include "coop_model.h"
++
++#include <algorithm>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <optional>
++
++#include <mspack.h>
++#include <lzx.h>
++
++namespace CoopModel
++{
++    // ---------------------------------------------------------------- helpers
++
++    static uint32_t BE32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
++    static uint16_t BE16(const uint8_t* p) { return uint16_t((p[0] << 8) | p[1]); }
++    static uint64_t BE64(const uint8_t* p) { return (uint64_t(BE32(p)) << 32) | BE32(p + 4); }
++
++    static std::vector<uint8_t> ReadFile(const std::filesystem::path& path)
++    {
++        std::ifstream file(path, std::ios::binary);
++        if (!file)
++            return {};
++
++        file.seekg(0, std::ios::end);
++        std::vector<uint8_t> data(size_t(file.tellg()));
++        file.seekg(0, std::ios::beg);
++        file.read(reinterpret_cast<char*>(data.data()), data.size());
++        return data;
++    }
++
++    // Bounds-checked view over a Hedgehog Engine file. Offsets inside the data
++    // block are relative to its start (0x18 in these files).
++    struct View
++    {
++        const std::vector<uint8_t>& d;
++        size_t base;
++        bool ok = true;
++
++        uint32_t U32(size_t abs) { if (abs + 4 > d.size()) { ok = false; return 0; } return BE32(&d[abs]); }
++        uint16_t U16(size_t abs) { if (abs + 2 > d.size()) { ok = false; return 0; } return BE16(&d[abs]); }
++        uint8_t U8(size_t abs) { if (abs + 1 > d.size()) { ok = false; return 0; } return d[abs]; }
++        size_t Ptr(size_t abs) { return base + U32(abs); }
++
++        std::string Str(size_t abs)
++        {
++            std::string s;
++            while (abs < d.size() && d[abs] != 0 && s.size() < 256)
++                s.push_back(char(d[abs++]));
++            if (abs >= d.size())
++                ok = false;
++            return s;
++        }
++    };
++
++    // ---------------------------------------------------------------- Xbox LZX (from tools/x_decompress)
++
++    struct ReadStream { const uint8_t* data; int size; };
++    struct WriteStream { uint8_t* data; size_t size; };
++
++    static int MspackRead(mspack_file* file, void* buffer, int bytes)
++    {
++        auto stream = reinterpret_cast<ReadStream*>(file);
++
++        if (stream->size == 0)
++        {
++            uint16_t size = BE16(stream->data);
++            stream->data += 2;
++
++            if ((size & 0xFF00) == 0xFF00)
++            {
++                stream->data += 1;
++                size = BE16(stream->data);
++                stream->data += 2;
++            }
++
++            stream->size = size;
++        }
++
++        int toRead = std::min(stream->size, bytes);
++        memcpy(buffer, stream->data, toRead);
++        stream->data += toRead;
++        stream->size -= toRead;
++        return toRead;
++    }
++
++    static int MspackWrite(mspack_file* file, void* buffer, int bytes)
++    {
++        auto stream = reinterpret_cast<WriteStream*>(file);
++        size_t toWrite = std::min(stream->size, size_t(bytes));
++        memcpy(stream->data, buffer, toWrite);
++        stream->data += toWrite;
++        stream->size -= toWrite;
++        return int(toWrite);
++    }
++
++    static void* MspackAlloc(mspack_system*, size_t bytes) { return operator new(bytes); }
++    static void MspackFree(void* ptr) { operator delete(ptr); }
++    static void MspackCopy(void* src, void* dst, size_t bytes) { memcpy(dst, src, bytes); }
++
++    static mspack_system g_lzxSystem = { nullptr, nullptr, MspackRead, MspackWrite, nullptr, nullptr, nullptr, MspackAlloc, MspackFree, MspackCopy };
++
++    static bool Decompress(std::vector<uint8_t>& file)
++    {
++        if (file.size() < 0x30 || BE32(file.data()) != 0x0FF512EE)
++            return true;
++
++        uint32_t windowSize = BE32(&file[0x10]);
++        uint32_t compressedBlockSize = BE32(&file[0x14]);
++        uint64_t uncompressedSize = BE64(&file[0x18]);
++        uint32_t uncompressedBlockSize = BE32(&file[0x28]);
++
++        if (uncompressedSize > 512ull * 1024 * 1024 || windowSize == 0)
++            return false;
++
++        std::vector<uint8_t> out(static_cast<size_t>(uncompressedSize));
++        WriteStream dst{ out.data(), out.size() };
++
++        int windowBits = 0;
++        while ((windowSize & 1) == 0)
++        {
++            windowBits++;
++            windowSize >>= 1;
++        }
++
++        const uint8_t* src = file.data() + 0x30;
++        const uint8_t* end = file.data() + file.size();
++
++        while (src + 4 <= end && dst.size > 0)
++        {
++            uint32_t blockSize = BE32(src);
++            src += 4;
++
++            if (src + blockSize > end)
++                return false;
++
++            ReadStream srcStream{ src, 0 };
++            size_t outBlock = std::min(size_t(uncompressedBlockSize), dst.size);
++
++            lzxd_stream* lzx = lzxd_init(&g_lzxSystem, reinterpret_cast<mspack_file*>(&srcStream), reinterpret_cast<mspack_file*>(&dst),
++                windowBits, 0, int(compressedBlockSize), off_t(outBlock), 0);
++
++            if (!lzx)
++                return false;
++
++            int result = lzxd_decompress(lzx, off_t(outBlock));
++            lzxd_free(lzx);
++
++            if (result != MSPACK_ERR_OK)
++                return false;
++
++            src += blockSize;
++        }
++
++        file = std::move(out);
++        return true;
++    }
++
++    // ---------------------------------------------------------------- archives
++
++    using FileMap = std::map<std::string, std::vector<uint8_t>>;
++
++    static std::string Lower(std::string s)
++    {
++        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(tolower(c)); });
++        return s;
++    }
++
++    static std::string PartName(int i)
++    {
++        char name[32];
++        snprintf(name, sizeof(name), "Sonic.ar.%02d", i);
++        return name;
++    }
++
++    static std::vector<std::filesystem::path> ArchiveParts(const std::filesystem::path& dir)
++    {
++        std::vector<std::filesystem::path> parts;
++        std::error_code ec;
++
++        for (int i = 0; i < 100; i++)
++        {
++            auto part = dir / PartName(i);
++            if (!std::filesystem::exists(part, ec))
++                break;
++            parts.push_back(part);
++        }
++
++        if (parts.empty() && std::filesystem::exists(dir / "Sonic.ar", ec))
++            parts.push_back(dir / "Sonic.ar");
++
++        return parts;
++    }
++
++    // Reads one .ar archive part into the map (existing names are kept).
++    static bool ReadArchive(std::vector<uint8_t> data, FileMap& files)
++    {
++        if (!Decompress(data))
++            return false;
++
++        size_t pos = 0x10;
++
++        while (pos + 0x15 <= data.size())
++        {
++            uint32_t entrySize = data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16) | (uint32_t(data[pos + 3]) << 24);
++            uint32_t dataSize = data[pos + 4] | (data[pos + 5] << 8) | (data[pos + 6] << 16) | (uint32_t(data[pos + 7]) << 24);
++            uint32_t dataOffset = data[pos + 8] | (data[pos + 9] << 8) | (data[pos + 10] << 16) | (uint32_t(data[pos + 11]) << 24);
++
++            if (entrySize == 0 || pos + entrySize > data.size() || pos + dataOffset + dataSize > data.size())
++                break;
++
++            std::string name;
++            for (size_t i = pos + 0x14; i < pos + dataOffset && data[i] != 0; i++)
++                name.push_back(char(data[i]));
++
++            auto key = Lower(name);
++            if (!files.contains(key))
++                files.emplace(key, std::vector<uint8_t>(data.begin() + pos + dataOffset, data.begin() + pos + dataOffset + dataSize));
++
++            pos += entrySize;
++        }
++
++        return true;
++    }
++
++    // ---------------------------------------------------------------- model
++
++    std::vector<uint16_t> JoinStrips(const std::vector<uint16_t>& indices)
++    {
++        std::vector<uint16_t> out;
++        out.reserve(indices.size() + indices.size() / 4);
++
++        std::vector<uint16_t> strip;
++
++        auto flush = [&]()
++        {
++            if (strip.empty())
++                return;
++
++            if (!out.empty())
++            {
++                out.push_back(out.back());
++                out.push_back(strip.front());
++
++                if (out.size() % 2 == 1)
++                    out.push_back(strip.front());
++            }
++
++            out.insert(out.end(), strip.begin(), strip.end());
++            strip.clear();
++        };
++
++        for (uint16_t index : indices)
++        {
++            if (index == 0xFFFF)
++                flush();
++            else
++                strip.push_back(index);
++        }
++
++        flush();
++        return out;
++    }
++
++    static bool ParseMesh(View& v, size_t at, Mesh& mesh)
++    {
++        mesh.material = v.Str(v.Ptr(at));
++
++        uint32_t indexCount = v.U32(at + 4);
++        size_t indexAt = v.Ptr(at + 8);
++        mesh.vertexCount = v.U32(at + 12);
++        mesh.vertexSize = v.U32(at + 16);
++        size_t vertexAt = v.Ptr(at + 20);
++        size_t elementAt = v.Ptr(at + 24);
++
++        if (indexCount > 1000000 || mesh.vertexCount > 65535 || mesh.vertexSize == 0 || mesh.vertexSize > 256)
++            return false;
++
++        if (indexAt + indexCount * 2 > v.d.size() || vertexAt + size_t(mesh.vertexCount) * mesh.vertexSize > v.d.size())
++            return false;
++
++        std::vector<uint16_t> fileIndices(indexCount);
++        for (uint32_t i = 0; i < indexCount; i++)
++            fileIndices[i] = BE16(&v.d[indexAt + i * 2]);
++
++        mesh.indices = JoinStrips(fileIndices);
++
++        for (uint16_t index : mesh.indices)
++        {
++            if (index >= mesh.vertexCount)
++                return false;
++        }
++
++        mesh.vertices.assign(v.d.begin() + vertexAt, v.d.begin() + vertexAt + size_t(mesh.vertexCount) * mesh.vertexSize);
++
++        for (int i = 0; i < 32; i++, elementAt += 12)
++        {
++            uint16_t stream = v.U16(elementAt);
++            if (stream == 0xFF || !v.ok)
++                break;
++
++            Element e;
++            e.offset = v.U16(elementAt + 2);
++            e.type = v.U32(elementAt + 4);
++            e.usage = v.U8(elementAt + 9);
++            e.usageIndex = v.U8(elementAt + 10);
++            mesh.elements.push_back(e);
++        }
++
++        return v.ok;
++    }
++
++    static bool ParseModel(const std::vector<uint8_t>& data, std::vector<Mesh>& meshes)
++    {
++        View v{ data, 0x18 };
++
++        uint32_t groupCount = v.U32(0x18);
++        size_t groupTable = v.Ptr(0x1C);
++
++        for (uint32_t g = 0; g < groupCount && g < 64 && v.ok; g++)
++        {
++            size_t group = v.Ptr(groupTable + g * 4);
++
++            // Opaque, transparent and punch-through meshes.
++            for (size_t slot = 0; slot < 24; slot += 8)
++            {
++                uint32_t count = v.U32(group + slot);
++                size_t table = v.Ptr(group + slot + 4);
++
++                for (uint32_t i = 0; i < count && i < 512 && v.ok; i++)
++                {
++                    Mesh mesh;
++                    if (!ParseMesh(v, v.Ptr(table + i * 4), mesh))
++                        return false;
++                    meshes.push_back(std::move(mesh));
++                }
++            }
++
++            // Special groups (water, etc.).
++            uint32_t specialCount = v.U32(group + 24);
++            if (specialCount > 0 && specialCount < 16)
++            {
++                size_t counts = v.Ptr(group + 32);
++                size_t lists = v.Ptr(group + 36);
++
++                for (uint32_t s = 0; s < specialCount && v.ok; s++)
++                {
++                    uint32_t count = v.U32(v.Ptr(counts + s * 4));
++                    size_t table = v.Ptr(lists + s * 4);
++
++                    for (uint32_t i = 0; i < count && i < 512 && v.ok; i++)
++                    {
++                        Mesh mesh;
++                        if (!ParseMesh(v, v.Ptr(table + i * 4), mesh))
++                            return false;
++                        meshes.push_back(std::move(mesh));
++                    }
++                }
++            }
++        }
++
++        return v.ok && !meshes.empty();
++    }
++
++    static const std::vector<uint8_t>* Find(const FileMap& files, const std::string& name)
++    {
++        auto it = files.find(Lower(name));
++        return it != files.end() ? &it->second : nullptr;
++    }
++
++    // material -> shader name + texset -> textures (type, dds name).
++    static void ResolveMaterial(const FileMap& files, Model& model, Mesh& mesh, std::map<std::string, int32_t>& textureIndices)
++    {
++        auto material = Find(files, mesh.material + ".material");
++        if (!material)
++            return;
++
++        View mv{ *material, 0x18 };
++        mesh.shader = mv.Str(mv.Ptr(0x18));
++        std::string texset = mv.Str(mv.Ptr(0x20));
++
++        auto texsetData = Find(files, texset + ".texset");
++        if (!texsetData || !mv.ok)
++            return;
++
++        View tv{ *texsetData, 0x18 };
++        uint32_t count = tv.U32(0x18);
++        size_t table = tv.Ptr(0x1C);
++
++        for (uint32_t i = 0; i < count && i < 16 && tv.ok; i++)
++        {
++            std::string textureName = tv.Str(tv.Ptr(table + i * 4));
++
++            auto textureData = Find(files, textureName + ".texture");
++            if (!textureData)
++                continue;
++
++            View xv{ *textureData, 0x18 };
++            std::string dds = xv.Str(xv.Ptr(0x18));
++            std::string type = xv.Str(xv.Ptr(0x20));
++
++            if (!xv.ok)
++                continue;
++
++            TextureRef ref{ type, -1 };
++
++            auto found = textureIndices.find(Lower(dds));
++            if (found != textureIndices.end())
++            {
++                ref.texture = found->second;
++            }
++            else if (auto ddsData = Find(files, dds + ".dds"))
++            {
++                ref.texture = int32_t(model.textures.size());
++                model.textures.push_back({ dds, *ddsData });
++                textureIndices.emplace(Lower(dds), ref.texture);
++            }
++
++            mesh.textures.push_back(std::move(ref));
++        }
++    }
++
++
++    std::filesystem::file_time_type SourceTime(const std::vector<std::filesystem::path>& searchDirs)
++    {
++        std::error_code ec;
++
++        for (auto& dir : searchDirs)
++        {
++            auto parts = ArchiveParts(dir);
++            if (parts.empty())
++                continue;
++
++            auto newest = std::filesystem::file_time_type::min();
++            for (auto& part : parts)
++                newest = std::max(newest, std::filesystem::last_write_time(part, ec));
++
++            return newest;
++        }
++
++        return std::filesystem::file_time_type::min();
++    }
++
++    bool Extract(const std::vector<std::filesystem::path>& searchDirs, Model& model, std::string& error)
++    {
++        FileMap files;
++        bool anyArchive = false;
++
++        for (auto& dir : searchDirs)
++        {
++            for (auto& part : ArchiveParts(dir))
++            {
++                anyArchive = true;
++
++                if (!ReadArchive(ReadFile(part), files))
++                {
++                    error = "could not read " + part.string();
++                    return false;
++                }
++            }
++        }
++
++        if (!anyArchive)
++        {
++            error = "no Sonic.ar archive found";
++            return false;
++        }
++
++        auto modelData = Find(files, "SonicRoot.model");
++        if (!modelData)
++        {
++            error = "SonicRoot.model not found in the Sonic archive";
++            return false;
++        }
++
++        model.meshes.clear();
++        model.textures.clear();
++
++        if (!ParseModel(*modelData, model.meshes))
++        {
++            error = "SonicRoot.model could not be read";
++            return false;
++        }
++
++        std::map<std::string, int32_t> textureIndices;
++        for (auto& mesh : model.meshes)
++            ResolveMaterial(files, model, mesh, textureIndices);
++
++        return true;
++    }
++
++    // ---------------------------------------------------------------- cache file (little-endian)
++
++    static constexpr uint32_t CPM2_MAGIC = 0x324D5043; // 'CPM2'
++    static constexpr uint32_t CPM2_VERSION = 1;
++
++    struct Writer
++    {
++        std::vector<uint8_t> out;
++        void U32(uint32_t v) { for (int i = 0; i < 4; i++) out.push_back(uint8_t(v >> (i * 8))); }
++        void Bytes(const void* p, size_t n) { auto b = reinterpret_cast<const uint8_t*>(p); out.insert(out.end(), b, b + n); }
++        void Str(const std::string& s) { U32(uint32_t(s.size())); Bytes(s.data(), s.size()); }
++    };
++
++    struct Reader
++    {
++        const std::vector<uint8_t>& d;
++        size_t pos = 0;
++        bool ok = true;
++
++        uint32_t U32()
++        {
++            if (pos + 4 > d.size()) { ok = false; return 0; }
++            uint32_t v = d[pos] | (d[pos + 1] << 8) | (d[pos + 2] << 16) | (uint32_t(d[pos + 3]) << 24);
++            pos += 4;
++            return v;
++        }
++
++        bool Bytes(void* p, size_t n)
++        {
++            if (pos + n > d.size()) { ok = false; return false; }
++            memcpy(p, &d[pos], n);
++            pos += n;
++            return true;
++        }
++
++        std::string Str()
++        {
++            uint32_t n = U32();
++            if (n > 4096 || pos + n > d.size()) { ok = false; return {}; }
++            std::string s(reinterpret_cast<const char*>(&d[pos]), n);
++            pos += n;
++            return s;
++        }
++    };
++
++    bool Save(const Model& model, const std::filesystem::path& path)
++    {
++        Writer w;
++        w.U32(CPM2_MAGIC);
++        w.U32(CPM2_VERSION);
++        w.Str(model.name);
++        w.U32(uint32_t(model.textures.size()));
++        w.U32(uint32_t(model.meshes.size()));
++
++        for (auto& texture : model.textures)
++        {
++            w.Str(texture.name);
++            w.U32(uint32_t(texture.dds.size()));
++            w.Bytes(texture.dds.data(), texture.dds.size());
++        }
++
++        for (auto& mesh : model.meshes)
++        {
++            w.Str(mesh.material);
++            w.Str(mesh.shader);
++            w.U32(uint32_t(mesh.indices.size()));
++            for (uint16_t index : mesh.indices) { w.out.push_back(uint8_t(index)); w.out.push_back(uint8_t(index >> 8)); }
++            w.U32(mesh.vertexCount);
++            w.U32(mesh.vertexSize);
++            w.Bytes(mesh.vertices.data(), mesh.vertices.size());
++            w.U32(uint32_t(mesh.elements.size()));
++            for (auto& e : mesh.elements)
++            {
++                w.U32(e.offset);
++                w.U32(e.type);
++                w.U32(e.usage | (uint32_t(e.usageIndex) << 8));
++            }
++            w.U32(uint32_t(mesh.textures.size()));
++            for (auto& t : mesh.textures)
++            {
++                w.Str(t.type);
++                w.U32(uint32_t(t.texture));
++            }
++        }
++
++        // Write to a temporary file first so other players never read a half-written model.
++        std::error_code ec;
++        std::filesystem::create_directories(path.parent_path(), ec);
++
++        auto temp = path;
++        temp += ".tmp";
++
++        {
++            std::ofstream file(temp, std::ios::binary | std::ios::trunc);
++            if (!file)
++                return false;
++            file.write(reinterpret_cast<const char*>(w.out.data()), w.out.size());
++            if (!file)
++                return false;
++        }
++
++        std::filesystem::rename(temp, path, ec);
++        return !ec;
++    }
++
++    bool Load(const std::filesystem::path& path, Model& model)
++    {
++        auto data = ReadFile(path);
++        Reader r{ data };
++
++        if (r.U32() != CPM2_MAGIC || r.U32() != CPM2_VERSION)
++            return false;
++
++        model.name = r.Str();
++        uint32_t textureCount = r.U32();
++        uint32_t meshCount = r.U32();
++
++        if (textureCount > 256 || meshCount > 1024)
++            return false;
++
++        model.textures.resize(textureCount);
++        for (auto& texture : model.textures)
++        {
++            texture.name = r.Str();
++            uint32_t size = r.U32();
++            if (!r.ok || size > 64 * 1024 * 1024)
++                return false;
++            texture.dds.resize(size);
++            r.Bytes(texture.dds.data(), size);
++        }
++
++        model.meshes.resize(meshCount);
++        for (auto& mesh : model.meshes)
++        {
++            mesh.material = r.Str();
++            mesh.shader = r.Str();
++
++            uint32_t indexCount = r.U32();
++            if (!r.ok || indexCount > 4000000)
++                return false;
++            mesh.indices.resize(indexCount);
++            r.Bytes(mesh.indices.data(), indexCount * 2); // Little-endian host.
++
++            mesh.vertexCount = r.U32();
++            mesh.vertexSize = r.U32();
++            if (!r.ok || mesh.vertexCount > 65535 || mesh.vertexSize > 256)
++                return false;
++            mesh.vertices.resize(size_t(mesh.vertexCount) * mesh.vertexSize);
++            r.Bytes(mesh.vertices.data(), mesh.vertices.size());
++
++            uint32_t elementCount = r.U32();
++            if (elementCount > 32)
++                return false;
++            mesh.elements.resize(elementCount);
++            for (auto& e : mesh.elements)
++            {
++                e.offset = uint16_t(r.U32());
++                e.type = r.U32();
++                uint32_t usage = r.U32();
++                e.usage = uint8_t(usage);
++                e.usageIndex = uint8_t(usage >> 8);
++            }
++
++            uint32_t texCount = r.U32();
++            if (texCount > 16)
++                return false;
++            mesh.textures.resize(texCount);
++            for (auto& t : mesh.textures)
++            {
++                t.type = r.Str();
++                t.texture = int32_t(r.U32());
++                if (t.texture >= int32_t(textureCount))
++                    t.texture = -1;
++            }
++
++            for (uint16_t index : mesh.indices)
++            {
++                if (index >= mesh.vertexCount)
++                    return false;
++            }
++        }
++
++        return r.ok;
++    }
++}
+diff --git a/UnleashedRecomp/coop/coop_model.h b/UnleashedRecomp/coop/coop_model.h
+new file mode 100644
+index 0000000..084f24d
+--- /dev/null
++++ b/UnleashedRecomp/coop/coop_model.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++// Character models for co-op partners.
++//
++// Each player's game pulls its own character model (SonicRoot.model, its
++// materials and textures) out of the Sonic archive of the character mod it
++// runs, or of the base game, and caches it as coop_models/<character>.cpm2.
++// The other games load that file to draw this player's character in their
++// world, posed with the bone matrices shared every frame.
++
++#include <cstdint>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++namespace CoopModel
++{
++    struct Element
++    {
++        uint16_t offset;
++        uint32_t type;      // Xbox 360 D3DDECLTYPE.
++        uint8_t usage;
++        uint8_t usageIndex;
++    };
++
++    struct TextureRef
++    {
++        std::string type;   // "diffuse", "specular", "normal", ...
++        int32_t texture;    // Index into Model::textures, -1 if missing.
++    };
++
++    struct Mesh
++    {
++        std::string material;
++        std::string shader;
++        std::vector<uint16_t> indices;  // Joined triangle strip, as the game uploads it.
++        uint32_t vertexCount = 0;
++        uint32_t vertexSize = 0;
++        std::vector<uint8_t> vertices;  // Raw big-endian vertex data, as stored in the model.
++        std::vector<Element> elements;
++        std::vector<TextureRef> textures;
++    };
++
++    struct Texture
++    {
++        std::string name;
++        std::vector<uint8_t> dds;
++    };
++
++    struct Model
++    {
++        std::string name;
++        std::vector<Texture> textures;
++        std::vector<Mesh> meshes;
++    };
++
++    // Joins a triangle strip with 0xFFFF restarts into one strip with degenerate
++    // triangles, the same way the game does before drawing.
++    std::vector<uint16_t> JoinStrips(const std::vector<uint16_t>& indices);
++
++    // Reads every Sonic.ar part found in the directories (earlier directories win)
++    // and extracts the player model. Compressed (retail) archives are supported.
++    bool Extract(const std::vector<std::filesystem::path>& searchDirs, Model& model, std::string& error);
++
++    // Newest modification time of the Sonic archives in the first directory that has them.
++    std::filesystem::file_time_type SourceTime(const std::vector<std::filesystem::path>& searchDirs);
++
++    bool Save(const Model& model, const std::filesystem::path& path);
++    bool Load(const std::filesystem::path& path, Model& model);
++}
+diff --git a/UnleashedRecomp/gpu/video.cpp b/UnleashedRecomp/gpu/video.cpp
+index 7761e6e..1f80195 100644
+--- a/UnleashedRecomp/gpu/video.cpp
++++ b/UnleashedRecomp/gpu/video.cpp
+@@ -27,6 +27,8 @@
+ #include <ui/options_menu.h>
+ #include <ui/game_window.h>
+ #include <coop/coop.h>
++#include <coop/coop_model.h>
++#include <future>
+ #include <ui/black_bar.h>
+ #include <patches/aspect_ratio_patches.h>
+ #include <user/config.h>
+@@ -3001,13 +3003,18 @@ static void ProcExecuteCommandList(const RenderCommand& cmd)
+     g_executedCommandList.notify_one();
+ }
+ 
++static void CoopBeginFrame();
++
+ static void ProcBeginCommandList(const RenderCommand& cmd)
+ {
+     DestructTempResources();
+     BeginCommandList();
+ 
+     if (Coop::IsActive())
++    {
+         Coop::OnFrameBoundary();
++        CoopBeginFrame();
++    }
+ }
+ 
+ static GuestSurface* GetBackBuffer() 
+@@ -4757,12 +4764,417 @@ static bool CoopIsSonicDraw(uint64_t& hash)
+ // and bone matrices. Both instances load the same Sonic model, so the local
+ // vertex/index buffers, textures and material constants match the partner's;
+ // only the transforms differ.
++// Texture slots of each Sonic shader (from the shaders' .psparam files): sampler type and register.
++struct CoopSamplerSlot
++{
++    const char* type;
++    uint8_t reg;
++};
++
++static const std::unordered_map<uint64_t, std::vector<CoopSamplerSlot>> g_coopShaderSamplers =
++{
++    { 0x31F290664FEF4378, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_ds@@
++    { 0x5537B953CE1011AF, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_ds@@_NoGI
++    { 0x9B7A67B2C06C2DB0, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_ds@@_NoLight
++    { 0xC79D0E102A3FFB8F, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_ds@@_NoLight_NoGI
++    { 0xF892B8D6DD7145EB, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_dsn@@
++    { 0x32F1C563BC462828, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_dsn@@_NoGI
++    { 0x890D6226D2C555F4, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_dsn@@_NoLight
++    { 0x2030A76DE52D2BC8, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "diffuse", 3 } } }, // SonicCloth_dsn@@_NoLight_NoGI
++    { 0xE62E165A1DDE0454, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@@
++    { 0x34B6862F8C2ACBC1, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@@_NoGI
++    { 0x5ED081BE0BE1431, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@@_NoLight
++    { 0xC20C57C8A207D13E, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@@_NoLight_NoGI
++    { 0xC9F9518451D27730, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@c@
++    { 0xBB2BBFA97E37E2D7, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@c@_NoGI
++    { 0x58E52C9901CFE861, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@c@_NoLight
++    { 0x24632ABFF8D7C268, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspe@c@_NoLight_NoGI
++    { 0x1D380B40FE2B0AB4, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@@
++    { 0x47048D1003ECAA39, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@@_NoGI
++    { 0xEB04658E4E1E3314, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@@_NoLight
++    { 0xD8A580A6287635A5, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@@_NoLight_NoGI
++    { 0x9A0A5C95D7725915, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@c@
++    { 0x566B0E341437E03A, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@c@_NoGI
++    { 0x42ED404104D554A, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@c@_NoLight
++    { 0xAB519FCF0A4F22CC, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEnamel_dspne@c@_NoLight_NoGI
++    { 0xF8D5AA84B0B3FE7, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@@
++    { 0x76461CE24FFF173, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@@_NoGI
++    { 0xB81A11F501434346, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@@_NoLight
++    { 0xA4F51BDF0184D15B, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@@_NoLight_NoGI
++    { 0xA15EA2DE4D37774A, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@c@
++    { 0x38AAA3BE21EE8F17, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@c@_NoGI
++    { 0x764F5259D4BF7DDA, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@c@_NoLight
++    { 0x384975468EA21188, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpe@c@_NoLight_NoGI
++    { 0x4860E71D54AE300F, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@@
++    { 0x9A15739105D7C938, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@@_NoGI
++    { 0x6F70AB12D0FC3C3A, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@@_NoLight
++    { 0x3F3DE21F7F0B6E1E, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@@_NoLight_NoGI
++    { 0x6D72F1488C2F60, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@c@
++    { 0x60F640A97E884F93, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@c@_NoGI
++    { 0x5A15BADB6D79D028, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@c@_NoLight
++    { 0xF0518B73B46FB381, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicEye_dpne@c@_NoLight_NoGI
++    { 0xCDE2D2BA3713C2BB, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@@
++    { 0xA9B7061DA1E8EF05, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@@_NoGI
++    { 0x3ABFB88446E9DDF9, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@@_NoLight
++    { 0x40A0AC18EED2C9CE, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@@_NoLight_NoGI
++    { 0xCF261FA346FA434, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@c@
++    { 0xE7D021B2EA48123A, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@c@_NoGI
++    { 0x9FE72559772CD6D9, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@c@_NoLight
++    { 0x66AF50618E018888, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpe@c@_NoLight_NoGI
++    { 0x107D1F10D7EFDB6E, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@@
++    { 0xC66491753C37BBF0, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@@_NoGI
++    { 0xE005F7A6374654C7, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@@_NoLight
++    { 0xB2D6AB5AAE06DE0D, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@@_NoLight_NoGI
++    { 0x554204642044FBD2, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@c@
++    { 0xA8E922E47B151211, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@c@_NoGI
++    { 0x89A7D5A98355E9D6, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@c@_NoLight
++    { 0x6BA6B41E1D2A5C62, { { "diffuse", 0 }, { "gloss", 1 }, { "normal", 2 }, { "reflection", 3 } } }, // SonicMetal_dpne@c@_NoLight_NoGI
++    { 0x902176ED2037F8B6, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dnf@@
++    { 0x6AAA62326BB7D062, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dnf@@_NoGI
++    { 0x4843F7E83216AE6B, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dnf@@_NoLight
++    { 0x4493BB6F3315A6CA, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dnf@@_NoLight_NoGI
++    { 0xE50B036B8266AA05, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspf@@
++    { 0x9721346C08BDC9B9, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspf@@_NoGI
++    { 0x8541AE4D878B3705, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspf@@_NoLight
++    { 0xC1FB51F87C449443, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspf@@_NoLight_NoGI
++    { 0x5A825721A94A627B, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspnf@@
++    { 0x9F433575C1202FE1, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspnf@@_NoGI
++    { 0xA0A2641E42FE87B4, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspnf@@_NoLight
++    { 0x5E1D8232C332A80B, { { "diffuse", 0 }, { "specular", 1 }, { "normal", 2 }, { "displacement", 3 } } }, // SonicSkin_dspnf@@_NoLight_NoGI
++};
++
++// ---- Partner character models ----
++// When another player shows a different character, its model (cached by that
++// player's game in coop_models) is drawn here with our shaders and that
++// player's bone matrices.
++
++struct CoopGpuMesh
++{
++    std::unique_ptr<RenderBuffer> vertexBuffer;
++    std::unique_ptr<RenderBuffer> indexBuffer;
++    uint32_t vertexBufferSize = 0;
++    uint32_t indexBufferSize = 0;
++    uint32_t indexCount = 0;
++    uint32_t stride = 0;
++    std::vector<std::pair<std::string, int32_t>> textures; // (type, model texture index)
++};
++
++struct CoopGpuModel
++{
++    std::string name;
++    std::vector<CoopGpuMesh> meshes;
++    std::vector<std::unique_ptr<GuestTexture>> textures;
++    ankerl::unordered_dense::map<uint32_t, std::vector<uint32_t>> meshesByIndexCount;
++};
++
++struct CoopModelSlot
++{
++    std::unique_ptr<CoopGpuModel> model;
++    std::future<std::unique_ptr<CoopModel::Model>> loading;
++    bool loadingStarted = false;
++    uint32_t retryAtFrame = 0;
++    uint32_t failures = 0;
++};
++
++struct CoopPartnerState
++{
++    std::string character;
++    bool sameCharacter = true;
++    CoopGpuModel* model = nullptr;
++    const Coop::FrameData* frame = nullptr;
++    std::vector<int32_t> meshForRecord;
++    std::vector<uint8_t> drawn;
++};
++
++static std::map<std::string, CoopModelSlot> g_coopModels;
++static CoopPartnerState g_coopPartners[Coop::MAX_PLAYERS];
++static ankerl::unordered_dense::set<uint64_t> g_coopLocalShaders;
++static ankerl::unordered_dense::set<uint64_t> g_coopLocalShadersLastFrame;
++static uint32_t g_coopFrame = 0;
++
++static std::unique_ptr<RenderBuffer> CoopCreateBuffer(const void* data, size_t size, bool isIndexBuffer)
++{
++    auto desc = isIndexBuffer ?
++        RenderBufferDesc::IndexBuffer(size, GetBufferHeapType()) :
++        RenderBufferDesc::VertexBuffer(size, GetBufferHeapType(), RenderBufferFlag::INDEX);
++
++    auto buffer = g_device->createBuffer(desc);
++
++    if (g_capabilities.gpuUploadHeap)
++    {
++        memcpy(buffer->map(), data, size);
++        buffer->unmap();
++    }
++    else
++    {
++        auto uploadBuffer = g_device->createBuffer(RenderBufferDesc::UploadBuffer(size));
++        memcpy(uploadBuffer->map(), data, size);
++        uploadBuffer->unmap();
++
++        ExecuteCopyCommandList([&]
++            {
++                g_copyCommandList->copyBufferRegion(buffer->at(0), uploadBuffer->at(0), size);
++            });
++    }
++
++    return buffer;
++}
++
++static std::unique_ptr<CoopGpuModel> CoopCreateGpuModel(const CoopModel::Model& source)
++{
++    auto model = std::make_unique<CoopGpuModel>();
++    model->name = source.name;
++
++    for (auto& texture : source.textures)
++    {
++        auto guestTexture = LoadTexture(texture.dds.data(), texture.dds.size());
++        if (!guestTexture)
++            Coop::Log("  texture %s could not be loaded", texture.name.c_str());
++        model->textures.push_back(std::move(guestTexture));
++    }
++
++    for (auto& mesh : source.meshes)
++    {
++        auto& gpu = model->meshes.emplace_back();
++
++        if (mesh.indices.empty() || mesh.vertices.empty() || (mesh.vertices.size() % 4) != 0)
++            continue;
++
++        // Same byte order the game uploads: vertex data swapped per 32-bit word, indices as little-endian 16-bit.
++        std::vector<uint32_t> vertices(mesh.vertices.size() / 4);
++        for (size_t i = 0; i < vertices.size(); i++)
++        {
++            uint32_t value;
++            memcpy(&value, &mesh.vertices[i * 4], 4);
++            vertices[i] = ByteSwap(value);
++        }
++
++        gpu.vertexBufferSize = uint32_t(mesh.vertices.size());
++        gpu.indexBufferSize = uint32_t(mesh.indices.size() * sizeof(uint16_t));
++        gpu.vertexBuffer = CoopCreateBuffer(vertices.data(), gpu.vertexBufferSize, false);
++        gpu.indexBuffer = CoopCreateBuffer(mesh.indices.data(), gpu.indexBufferSize, true);
++        gpu.indexCount = uint32_t(mesh.indices.size());
++        gpu.stride = mesh.vertexSize;
++
++        for (auto& texture : mesh.textures)
++            gpu.textures.emplace_back(texture.type, texture.texture);
++
++        model->meshesByIndexCount[gpu.indexCount].push_back(uint32_t(model->meshes.size() - 1));
++
++        Coop::Log("  partner mesh %-22s indices %5u vertices %5u textures %zu", mesh.material.c_str(), gpu.indexCount, mesh.vertexCount, gpu.textures.size());
++    }
++
++    Coop::Log("Loaded partner model '%s': %zu meshes, %zu textures", model->name.c_str(), model->meshes.size(), model->textures.size());
++    return model;
++}
++
++// Returns the model when it's ready, starting or finishing its load otherwise.
++static CoopGpuModel* CoopGetModel(const std::string& name)
++{
++    auto& slot = g_coopModels[name];
++
++    if (slot.model)
++        return slot.model.get();
++
++    if (!slot.loadingStarted)
++    {
++        if (g_coopFrame < slot.retryAtFrame)
++            return nullptr;
++
++        slot.loadingStarted = true;
++        slot.loading = std::async(std::launch::async, [name]()
++            {
++                auto model = std::make_unique<CoopModel::Model>();
++                if (!CoopModel::Load(Coop::ModelCachePath(name), *model))
++                    model.reset();
++                return model;
++            });
++
++        return nullptr;
++    }
++
++    if (slot.loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
++        return nullptr;
++
++    auto source = slot.loading.get();
++    slot.loadingStarted = false;
++
++    if (!source)
++    {
++        // The file may still be being written. Try again later, a few times.
++        slot.failures++;
++        slot.retryAtFrame = g_coopFrame + 300;
++
++        if (slot.failures <= 3)
++            Coop::Log("Could not read the model for '%s' (%s)%s", name.c_str(), Coop::ModelCachePath(name).string().c_str(),
++                slot.failures == 3 ? ", giving up after this" : "");
++
++        if (slot.failures >= 3)
++            slot.retryAtFrame = UINT32_MAX;
++
++        return nullptr;
++    }
++
++    slot.model = CoopCreateGpuModel(*source);
++    return slot.model.get();
++}
++
++// Render thread, at the start of every frame (after Coop::OnFrameBoundary).
++static void CoopBeginFrame()
++{
++    g_coopFrame++;
++
++    std::swap(g_coopLocalShaders, g_coopLocalShadersLastFrame);
++    g_coopLocalShaders.clear();
++
++    for (int slot = 0; slot < Coop::MAX_PLAYERS; slot++)
++    {
++        auto& partner = g_coopPartners[slot];
++        partner.frame = Coop::PartnerFrame(slot);
++        partner.model = nullptr;
++
++        if (partner.frame == nullptr)
++            continue;
++
++        // The name only changes when that player restarts; checking twice a second is plenty.
++        if ((g_coopFrame % 30) == 1 || partner.character.empty())
++            partner.character = Coop::PartnerCharacter(slot);
++
++        partner.sameCharacter = partner.character.empty() || partner.character == Coop::LocalCharacter();
++
++        if (partner.sameCharacter)
++            continue;
++
++        partner.model = CoopGetModel(partner.character);
++
++        if (partner.model == nullptr)
++            continue;
++
++        // Match each of the partner's draws to a mesh of its model by index count (in mesh order for repeats).
++        auto& frame = *partner.frame;
++        partner.meshForRecord.assign(frame.drawCount, -1);
++        partner.drawn.assign(frame.drawCount, 0);
++
++        ankerl::unordered_dense::map<uint32_t, uint32_t> seen;
++
++        for (uint32_t i = 0; i < frame.drawCount; i++)
++        {
++            auto found = partner.model->meshesByIndexCount.find(frame.draws[i].primCount);
++            if (found == partner.model->meshesByIndexCount.end())
++                continue;
++
++            uint32_t nth = seen[frame.draws[i].primCount]++;
++            if (nth < found->second.size())
++                partner.meshForRecord[i] = int32_t(found->second[nth]);
++        }
++    }
++}
++
++static void CoopDrawPartnerMesh(const CoopGpuModel& model, const CoopGpuMesh& mesh, const Coop::DrawRecord& record, uint64_t pixelShaderHash)
++{
++    // Only draw meshes that use the same vertex layout size as the draw in progress.
++    if (!mesh.vertexBuffer || mesh.stride != g_inputSlots[0].stride)
++    {
++        Coop::g_statUnmatched++;
++        return;
++    }
++
++    // ---- textures: put the partner's texture of each type into the slot this shader reads it from.
++    struct SavedTexture { uint8_t reg; uint32_t t2d, t3d, cube; };
++    SavedTexture savedTextures[8];
++    uint32_t savedTextureCount = 0;
++
++    auto samplers = g_coopShaderSamplers.find(pixelShaderHash);
++    if (samplers != g_coopShaderSamplers.end())
++    {
++        ankerl::unordered_dense::map<std::string_view, uint32_t> occurrence;
++
++        for (auto& sampler : samplers->second)
++        {
++            uint32_t nth = occurrence[sampler.type]++;
++            int32_t first = -1, match = -1;
++            uint32_t count = 0;
++
++            for (auto& [type, index] : mesh.textures)
++            {
++                if (type != sampler.type || index < 0)
++                    continue;
++
++                if (first < 0)
++                    first = index;
++
++                if (count++ == nth)
++                {
++                    match = index;
++                    break;
++                }
++            }
++
++            if (match < 0)
++                match = first;
++
++            if (match < 0 || size_t(match) >= model.textures.size() || !model.textures[match] || savedTextureCount >= std::size(savedTextures))
++                continue;
++
++            uint8_t reg = sampler.reg;
++            savedTextures[savedTextureCount++] = { reg, g_sharedConstants.texture2DIndices[reg], g_sharedConstants.texture3DIndices[reg], g_sharedConstants.textureCubeIndices[reg] };
++            SetTextureInRenderThread(reg, model.textures[match].get());
++        }
++    }
++
++    // ---- buffers
++    auto savedVertexBuffer = g_vertexBufferViews[0];
++    auto savedIndexBuffer = g_indexBufferView;
++
++    g_vertexBufferViews[0].buffer = mesh.vertexBuffer->at(0);
++    g_vertexBufferViews[0].size = mesh.vertexBufferSize;
++    g_dirtyStates.vertexStreamFirst = std::min<uint8_t>(g_dirtyStates.vertexStreamFirst, 0);
++    g_dirtyStates.vertexStreamLast = std::max<uint8_t>(g_dirtyStates.vertexStreamLast, 0);
++
++    g_indexBufferView.buffer = mesh.indexBuffer->at(0);
++    g_indexBufferView.size = mesh.indexBufferSize;
++    g_indexBufferView.format = RenderFormat::R16_UINT;
++    g_dirtyStates.indices = true;
++
++    // ---- the partner's world and bone matrices
++    memcpy(&g_vertexShaderConstants[Coop::WORLD_REGISTER * 4], record.world, sizeof(record.world));
++    memcpy(&g_vertexShaderConstants[Coop::PALETTE_REGISTER * 4], record.palette, sizeof(record.palette));
++    g_dirtyStates.vertexShaderConstants = true;
++
++    FlushRenderStateForRenderThread();
++    g_commandLists[g_frame]->drawIndexedInstanced(mesh.indexCount, 1, 0, 0, 0);
++
++    // ---- restore what the game had bound
++    g_vertexBufferViews[0] = savedVertexBuffer;
++    g_dirtyStates.vertexStreamFirst = std::min<uint8_t>(g_dirtyStates.vertexStreamFirst, 0);
++    g_dirtyStates.vertexStreamLast = std::max<uint8_t>(g_dirtyStates.vertexStreamLast, 0);
++
++    g_indexBufferView = savedIndexBuffer;
++    g_dirtyStates.indices = true;
++
++    for (uint32_t i = 0; i < savedTextureCount; i++)
++    {
++        auto& saved = savedTextures[i];
++        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture2DIndices[saved.reg], saved.t2d);
++        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.texture3DIndices[saved.reg], saved.t3d);
++        SetDirtyValue(g_dirtyStates.sharedConstants, g_sharedConstants.textureCubeIndices[saved.reg], saved.cube);
++    }
++
++    Coop::g_statReplayed++;
++}
++
++// Records every local Sonic draw. Then, for each partner:
++// - same character: draws this piece again with the partner's world and bone
++//   matrices (both games loaded the same model, so our buffers match theirs);
++// - different character: draws the partner's own meshes that use this shader.
+ static void CoopRecordAndReplay(uint32_t startIndex, uint32_t primCount, int32_t baseVertexIndex)
+ {
+     uint64_t psHash;
+     if (!CoopIsSonicDraw(psHash))
+         return;
+ 
++    g_coopLocalShaders.insert(psHash);
++
+     auto& local = Coop::LocalFrame();
+ 
+     uint32_t occurrence = 0;
+@@ -4791,51 +5203,76 @@ static void CoopRecordAndReplay(uint32_t startIndex, uint32_t primCount, int32_t
+ 
+     uint32_t savedWorld[Coop::WORLD_WORDS];
+     uint32_t savedPalette[Coop::PALETTE_WORDS];
+-    bool saved = false;
++    memcpy(savedWorld, worldConstants, sizeof(savedWorld));
++    memcpy(savedPalette, paletteConstants, sizeof(savedPalette));
++    bool changed = false;
+ 
+-    // Draw the same piece of Sonic once for every connected partner, with that partner's transforms.
+     for (int slot = 0; slot < Coop::MAX_PLAYERS; slot++)
+     {
+-        auto partner = Coop::PartnerFrame(slot);
+-        if (partner == nullptr)
++        auto& partner = g_coopPartners[slot];
++        auto frame = partner.frame;
++        if (frame == nullptr)
+             continue;
+ 
+-        const Coop::DrawRecord* match = nullptr;
+-        for (uint32_t i = 0; i < partner->drawCount; i++)
++        if (partner.sameCharacter)
+         {
+-            auto& d = partner->draws[i];
+-            if (d.psHash == psHash && d.startIndex == startIndex && d.primCount == primCount &&
+-                d.baseVertexIndex == baseVertexIndex && d.occurrence == occurrence)
++            const Coop::DrawRecord* match = nullptr;
++            for (uint32_t i = 0; i < frame->drawCount; i++)
+             {
+-                match = &d;
+-                break;
++                auto& d = frame->draws[i];
++                if (d.psHash == psHash && d.startIndex == startIndex && d.primCount == primCount &&
++                    d.baseVertexIndex == baseVertexIndex && d.occurrence == occurrence)
++                {
++                    match = &d;
++                    break;
++                }
+             }
+-        }
+ 
+-        if (match == nullptr)
+-        {
+-            Coop::g_statUnmatched++;
++            if (match == nullptr)
++            {
++                Coop::g_statUnmatched++;
++                continue;
++            }
++
++            memcpy(worldConstants, match->world, sizeof(savedWorld));
++            memcpy(paletteConstants, match->palette, sizeof(savedPalette));
++            g_dirtyStates.vertexShaderConstants = true;
++            changed = true;
++
++            FlushRenderStateForRenderThread();
++            g_commandLists[g_frame]->drawIndexedInstanced(primCount, 1, startIndex, baseVertexIndex, 0);
++
++            Coop::g_statReplayed++;
+             continue;
+         }
+ 
+-        if (!saved)
++        if (partner.model == nullptr)
++            continue;
++
++        // Draw the partner's meshes made with this shader. Meshes whose shader we
++        // never use ourselves (e.g. Sonic's metal shoes on a Tails screen) are
++        // drawn with whatever Sonic shader comes first, so they don't go missing.
++        bool fallbackAllowed = !g_coopLocalShadersLastFrame.empty();
++
++        for (uint32_t i = 0; i < frame->drawCount; i++)
+         {
+-            memcpy(savedWorld, worldConstants, sizeof(savedWorld));
+-            memcpy(savedPalette, paletteConstants, sizeof(savedPalette));
+-            saved = true;
+-        }
++            if (partner.drawn[i] || partner.meshForRecord[i] < 0)
++                continue;
+ 
+-        memcpy(worldConstants, match->world, sizeof(savedWorld));
+-        memcpy(paletteConstants, match->palette, sizeof(savedPalette));
+-        g_dirtyStates.vertexShaderConstants = true;
++            auto& record = frame->draws[i];
++            bool sameShader = record.psHash == psHash;
++            bool fallback = fallbackAllowed && !g_coopLocalShadersLastFrame.contains(record.psHash);
+ 
+-        FlushRenderStateForRenderThread();
+-        g_commandLists[g_frame]->drawIndexedInstanced(primCount, 1, startIndex, baseVertexIndex, 0);
++            if (!sameShader && !fallback)
++                continue;
+ 
+-        Coop::g_statReplayed++;
++            partner.drawn[i] = 1;
++            CoopDrawPartnerMesh(*partner.model, partner.model->meshes[partner.meshForRecord[i]], record, psHash);
++            changed = true;
++        }
+     }
+ 
+-    if (saved)
++    if (changed)
+     {
+         memcpy(worldConstants, savedWorld, sizeof(savedWorld));
+         memcpy(paletteConstants, savedPalette, sizeof(savedPalette));
+diff --git a/UnleashedRecomp/main.cpp b/UnleashedRecomp/main.cpp
+index a6d5191..87591ee 100644
+--- a/UnleashedRecomp/main.cpp
++++ b/UnleashedRecomp/main.cpp
+@@ -245,6 +245,7 @@ int main(int argc, char *argv[])
+ 
+     Config::Load();
+     Coop::ApplyConfigOverrides();
++    Coop::StartCharacterSetup();
+ 
+     if (forceInstallationCheck)
+     {
+diff --git a/UnleashedRecomp/mod/mod_loader.cpp b/UnleashedRecomp/mod/mod_loader.cpp
+index 804cc2f..7ec6214 100644
+--- a/UnleashedRecomp/mod/mod_loader.cpp
++++ b/UnleashedRecomp/mod/mod_loader.cpp
+@@ -10,6 +10,7 @@
+ #include <os/logger.h>
+ #include <os/process.h>
+ #include <xxHashMap.h>
++#include <coop/coop.h>
+ 
+ enum class ModType
+ {
+@@ -91,7 +92,25 @@ std::vector<std::filesystem::path>* ModLoader::GetIncludeDirectories(size_t modI
+     return modIndex < g_mods.size() ? &g_mods[modIndex].includeDirs : nullptr;
+ }
+ 
++static void LoadConfiguredMods();
++
+ void ModLoader::Init()
++{
++    LoadConfiguredMods();
++
++    // Co-op: this player's character mod goes on top of the normal mod list.
++    if (Coop::IsActive() && !Coop::CharacterModDirs().empty())
++    {
++        Mod mod;
++        mod.type = ModType::HMM;
++        mod.includeDirs = Coop::CharacterModDirs();
++        g_mods.insert(g_mods.begin(), std::move(mod));
++
++        LOGF_IMPL(Utility, "Mod Loader", "Co-op character mod: \"{}\"", Coop::CharacterModDirs().front().string());
++    }
++}
++
++static void LoadConfiguredMods()
+ {
+     const std::filesystem::path& userPath = GetUserPath();
+ 
+@@ -121,7 +140,7 @@ void ModLoader::Init()
+     if (configIni.getString("CPKREDIR", "LogType", std::string()) == "console")
+     {
+         os::process::ShowConsole();
+-        s_isLogTypeConsole = true;
++        ModLoader::s_isLogTypeConsole = true;
+     }
+ 
+     std::string modsDbIniFilePathU8 = configIni.getString("CPKREDIR", "ModsDbIni", "");
+-- 
+2.43.0
+

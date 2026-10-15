@@ -1,0 +1,917 @@
+From e7a88cff6d439d40ecb3e9031f4aca6a92a97f71 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 17:10:09 -0400
+Subject: [PATCH 04/11] Co-op for up to 4 players: 2x2 window layout, 4
+ shared-memory slots, replay every partner Sonic, controller claiming saved in
+ coop_pads.ini
+
+Build notes (Linux cross-build with llvm-mingw, no vcpkg):
+- freetype 2.13.3 and curl 8.11.1 (schannel) built static into a prefix
+- -DPLUME_NO_D3D12=ON -DUNLEASHED_RECOMP_D3D12=OFF -DD3D12_AGILITY_SDK_ENABLED=OFF
+- symlinks in mingw include: Windows.h, ShlObj_core.h -> shlobj.h; libShcore.a, libSynchronization.a
+- XenonRecomp fmt: add #include <cstdlib> to format.h
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/CMakeLists.txt         |   1 +
+ UnleashedRecomp/coop/coop.cpp          | 514 +++++++++++++++++++------
+ UnleashedRecomp/coop/coop.h            |  42 +-
+ UnleashedRecomp/gpu/video.cpp          |  71 ++--
+ UnleashedRecomp/hid/driver/sdl_hid.cpp |  21 +-
+ 5 files changed, 470 insertions(+), 179 deletions(-)
+
+diff --git a/UnleashedRecomp/CMakeLists.txt b/UnleashedRecomp/CMakeLists.txt
+index 575e09c..769b9c5 100644
+--- a/UnleashedRecomp/CMakeLists.txt
++++ b/UnleashedRecomp/CMakeLists.txt
+@@ -397,6 +397,7 @@ if (WIN32)
+         target_link_libraries(UnleashedRecomp PRIVATE windowsapp)
+     else()
+         target_link_libraries(UnleashedRecomp PRIVATE ole32 uuid shell32 version imm32 setupapi oleaut32 ws2_32 crypt32 bcrypt advapi32)
++        target_compile_definitions(UnleashedRecomp PRIVATE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)
+     endif()
+ endif()
+ 
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index 04ad6b3..2292fb5 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -5,6 +5,7 @@
+ #include <os/process.h>
+ #include <cstdarg>
+ #include <atomic>
++#include <fstream>
+ 
+ extern std::filesystem::path g_userPath;
+ 
+@@ -46,11 +47,254 @@ namespace Coop
+         fflush(g_logFile);
+     }
+ 
++    // ---------------------------------------------------------------- shared memory layout
++
++    constexpr uint32_t SHARED_MAGIC = 0x434F4F50; // 'COOP'
++    constexpr uint32_t SHARED_VERSION = 4;
++    constexpr size_t PAD_PATH_SIZE = 512;
++
++    struct Slot
++    {
++        std::atomic<uint32_t> sequence;      // Odd while being written.
++        std::atomic<uint64_t> heartbeatMs;
++        std::atomic<uint32_t> processId;
++        char padPath[PAD_PATH_SIZE];         // Controller claimed by this player (empty = none). Guarded by SharedBlock::lock.
++        FrameData frame;
++    };
++
++    struct SharedBlock
++    {
++        uint32_t magic;
++        uint32_t version;
++        std::atomic<uint32_t> lock;
++        Slot slots[MAX_PLAYERS];
++    };
++
++    static SharedBlock* g_shared = nullptr;
++    static std::once_flag g_sharedOnce;
++
++    static uint64_t NowMs()
++    {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    static void EnsureShared()
++    {
++        std::call_once(g_sharedOnce, []()
++        {
++#ifdef _WIN32
++            HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v4");
++            if (!mapping)
++            {
++                Log("CreateFileMapping failed (%lu)", GetLastError());
++                return;
++            }
++
++            bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
++
++            auto block = reinterpret_cast<SharedBlock*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedBlock)));
++            if (!block)
++            {
++                Log("MapViewOfFile failed (%lu)", GetLastError());
++                return;
++            }
++
++            if (!existed || block->magic != SHARED_MAGIC)
++            {
++                block->magic = SHARED_MAGIC;
++                block->version = SHARED_VERSION;
++            }
++
++            auto& local = block->slots[LocalIndex()];
++            local.processId.store(GetCurrentProcessId(), std::memory_order_release);
++            local.heartbeatMs.store(0, std::memory_order_release);
++
++            g_shared = block;
++            Log("Shared memory %s (%zu bytes)", existed ? "opened" : "created", sizeof(SharedBlock));
++#endif
++        });
++    }
++
++    struct SharedLock
++    {
++        SharedLock()
++        {
++            if (!g_shared)
++                return;
++
++            uint32_t expected = 0;
++            auto start = NowMs();
++
++            while (!g_shared->lock.compare_exchange_weak(expected, 1, std::memory_order_acquire))
++            {
++                expected = 0;
++
++                // A crashed instance could leave the lock held. Steal it after a while.
++                if (NowMs() - start > 500)
++                {
++                    g_shared->lock.store(1, std::memory_order_acquire);
++                    break;
++                }
++
++                std::this_thread::yield();
++            }
++        }
++
++        ~SharedLock()
++        {
++            if (g_shared)
++                g_shared->lock.store(0, std::memory_order_release);
++        }
++    };
++
++    // Is the instance in this slot running right now?
++    static bool IsSlotAlive(int slot)
++    {
++        if (!g_shared)
++            return false;
++
++        if (slot == LocalIndex())
++            return true;
++
++        uint32_t pid = g_shared->slots[slot].processId.load(std::memory_order_acquire);
++        if (pid == 0)
++            return false;
++
++#ifdef _WIN32
++        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++        if (!process)
++            return false;
++
++        DWORD exitCode = 0;
++        bool alive = GetExitCodeProcess(process, &exitCode) && exitCode == STILL_ACTIVE;
++        CloseHandle(process);
++        return alive;
++#else
++        return true;
++#endif
++    }
++
++    // ---------------------------------------------------------------- remembered controllers (coop_pads.ini)
++
++    static std::string g_rememberedPad;
++
++    static std::filesystem::path PadsIniPath()
++    {
++        return os::process::GetExecutableRoot() / "coop_pads.ini";
++    }
++
++    static std::map<int, std::string> ReadPadsIni()
++    {
++        std::map<int, std::string> result;
++        std::ifstream file(PadsIniPath());
++        std::string line;
++
++        while (std::getline(file, line))
++        {
++            if (!line.empty() && line.back() == '\r')
++                line.pop_back();
++
++            if (line.rfind("player", 0) != 0)
++                continue;
++
++            auto eq = line.find('=');
++            if (eq == std::string::npos)
++                continue;
++
++            int player = atoi(line.substr(6, eq - 6).c_str());
++            if (player >= 1 && player <= MAX_PLAYERS && eq + 1 < line.size())
++                result[player] = line.substr(eq + 1);
++        }
++
++        return result;
++    }
++
++    static void RememberPad(const std::string& path)
++    {
++#ifdef _WIN32
++        // Several instances can write the file at once.
++        HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\UnleashedRecompCoopPadsIni");
++        if (mutex)
++            WaitForSingleObject(mutex, 2000);
++#endif
++
++        auto pads = ReadPadsIni();
++        pads[g_player] = path;
++
++        std::ofstream file(PadsIniPath(), std::ios::trunc);
++        for (auto& [player, padPath] : pads)
++            file << "player" << player << "=" << padPath << "\n";
++
++#ifdef _WIN32
++        if (mutex)
++        {
++            ReleaseMutex(mutex);
++            CloseHandle(mutex);
++        }
++#endif
++
++        g_rememberedPad = path;
++    }
++
++    bool HasRememberedController()
++    {
++        return !g_rememberedPad.empty();
++    }
++
++    static void PublishClaim(const std::string& path)
++    {
++        if (!g_shared)
++            return;
++
++        auto& local = g_shared->slots[LocalIndex()];
++        strncpy(local.padPath, path.c_str(), PAD_PATH_SIZE - 1);
++        local.padPath[PAD_PATH_SIZE - 1] = '\0';
++    }
++
++    bool OwnsController(int ordinal, const char* path, bool buttonPressed)
++    {
++        if (!IsActive())
++            return true;
++
++        if (g_padForced)
++            return g_padIndex >= 0 && ordinal == g_padIndex;
++
++        std::string devicePath = path ? path : "";
++
++        if (!g_rememberedPad.empty())
++            return devicePath == g_rememberedPad;
++
++        // Claim mode: nothing remembered for this player yet.
++        if (!buttonPressed || devicePath.empty() || !g_shared)
++            return false;
++
++        SharedLock lock;
++
++        // Claims go in player order, so pressing a button on each controller
++        // in turn hands them to player 1, 2, 3, 4.
++        for (int i = 0; i < LocalIndex(); i++)
++        {
++            if (IsSlotAlive(i) && g_shared->slots[i].padPath[0] == '\0')
++                return false;
++        }
++
++        for (int i = 0; i < MAX_PLAYERS; i++)
++        {
++            if (i != LocalIndex() && IsSlotAlive(i) && devicePath == g_shared->slots[i].padPath)
++                return false;
++        }
++
++        PublishClaim(devicePath);
++        RememberPad(devicePath);
++        Log("Player %d claimed controller %s", g_player, devicePath.c_str());
++        return true;
++    }
++
+     // ---------------------------------------------------------------- startup
+ 
+     void ParseArgs(int argc, char* argv[])
+     {
+-        bool padSet = false;
++        const char* position = nullptr;
+ 
+         for (int i = 1; i < argc; i++)
+         {
+@@ -59,14 +303,19 @@ namespace Coop
+             if (strcmp(argv[i], "--player") == 0)
+             {
+                 if (auto v = next())
+-                    g_player = std::clamp(atoi(v), 1, 2);
++                    g_player = std::clamp(atoi(v), 1, MAX_PLAYERS);
++            }
++            else if (strcmp(argv[i], "--players") == 0)
++            {
++                if (auto v = next())
++                    g_playerCount = std::clamp(atoi(v), 2, MAX_PLAYERS);
+             }
+             else if (strcmp(argv[i], "--pad") == 0)
+             {
+                 if (auto v = next())
+                 {
+                     g_padIndex = atoi(v);
+-                    padSet = true;
++                    g_padForced = true;
+                 }
+             }
+             else if (strcmp(argv[i], "--split") == 0)
+@@ -74,6 +323,10 @@ namespace Coop
+                 if (auto v = next())
+                     g_splitVertical = (strcmp(v, "vertical") == 0 || strcmp(v, "v") == 0);
+             }
++            else if (strcmp(argv[i], "--position") == 0)
++            {
++                position = next();
++            }
+             else if (strcmp(argv[i], "--display") == 0)
+             {
+                 if (auto v = next())
+@@ -85,28 +338,82 @@ namespace Coop
+             }
+         }
+ 
+-        if (g_player != 0 && !padSet)
+-            g_padIndex = g_player - 1;
++        if (g_player == 0)
++            return;
++
++        if (g_playerCount == 0)
++            g_playerCount = std::max(2, g_player);
++
++        g_playerCount = std::max(g_playerCount, g_player);
++
++        // Screen slot. 2 players: 0 = top/left, 1 = bottom/right. 3-4 players: quarters, 0 1 / 2 3.
++        if (position)
++        {
++            std::string p = position;
++
++            if (g_playerCount <= 2)
++            {
++                if (p == "top" || p == "left")
++                    g_slot = 0;
++                else if (p == "bottom" || p == "right")
++                    g_slot = 1;
++
++                if (p == "left" || p == "right")
++                    g_splitVertical = true;
++            }
++            else
++            {
++                if (p == "top-left" || p == "tl")
++                    g_slot = 0;
++                else if (p == "top-right" || p == "tr")
++                    g_slot = 1;
++                else if (p == "bottom-left" || p == "bl")
++                    g_slot = 2;
++                else if (p == "bottom-right" || p == "br")
++                    g_slot = 3;
++            }
++        }
++
++        if (g_slot < 0)
++            g_slot = g_player - 1;
++
++        EnsureShared();
+ 
+-        if (g_player != 0)
++        if (!g_padForced)
+         {
+-            Log("Co-op instance: player %d, controller ordinal %d, split %s, display %d",
+-                g_player, g_padIndex, g_splitVertical ? "left/right" : "top/bottom", g_display);
++            auto pads = ReadPadsIni();
++            auto it = pads.find(g_player);
++
++            if (it != pads.end())
++            {
++                g_rememberedPad = it->second;
++                Log("Remembered controller for player %d: %s", g_player, g_rememberedPad.c_str());
++            }
++
++            {
++                SharedLock lock;
++                PublishClaim(g_rememberedPad);
++            }
+         }
++
++        Log("Co-op instance: player %d of %d, screen slot %d, controller %s, display %d",
++            g_player, g_playerCount, g_slot,
++            g_padForced ? fmt::format("ordinal {}", g_padIndex).c_str() : (g_rememberedPad.empty() ? "press a button to claim" : "remembered"),
++            g_display);
+     }
+ 
+     void SetupUserPath()
+     {
+-        if (g_player != 2)
++        if (g_player <= 1)
+             return;
+ 
+         std::error_code ec;
+         auto parent = g_userPath;
+-        auto own = parent / "coop_p2";
++        auto own = parent / fmt::format("coop_p{}", g_player);
+ 
+         std::filesystem::create_directories(own / "save", ec);
+ 
+-        // Player 2 always starts from player 1's settings and save, so both
++        // Every other player starts from player 1's settings and save, so all
+         // instances have the same unlocks and graphics options.
+         if (std::filesystem::exists(parent / "config.toml"))
+             std::filesystem::copy_file(parent / "config.toml", own / "config.toml", std::filesystem::copy_options::overwrite_existing, ec);
+@@ -121,7 +428,7 @@ namespace Coop
+         }
+ 
+         g_userPath = own;
+-        Log("Player 2 user path: %s", own.string().c_str());
++        Log("Player %d user path: %s", g_player, own.string().c_str());
+     }
+ 
+     void ApplyConfigOverrides()
+@@ -133,8 +440,8 @@ namespace Coop
+         Config::WindowState = EWindowState::Normal;
+         Config::AllowBackgroundInput = true;
+ 
+-        // Only one instance plays music, otherwise both tracks play on top of each other slightly out of sync.
+-        if (g_player == 2)
++        // Only player 1 plays music, otherwise the tracks play on top of each other slightly out of sync.
++        if (g_player != 1)
+             Config::MusicVolume = 0.0f;
+     }
+ 
+@@ -188,13 +495,19 @@ namespace Coop
+             bx = bounds.x; by = bounds.y; bw = bounds.w; bh = bounds.h;
+         }
+ 
+-        int slot = g_player - 1;
+-
+-        if (g_splitVertical)
++        if (g_playerCount > 2)
++        {
++            // 2x2 grid.
++            w = bw / 2;
++            h = bh / 2;
++            x = bx + (g_slot % 2) * w;
++            y = by + (g_slot / 2) * h;
++        }
++        else if (g_splitVertical)
+         {
+             w = bw / 2;
+             h = bh;
+-            x = bx + slot * w;
++            x = bx + g_slot * w;
+             y = by;
+         }
+         else
+@@ -202,86 +515,64 @@ namespace Coop
+             w = bw;
+             h = bh / 2;
+             x = bx;
+-            y = by + slot * h;
++            y = by + g_slot * h;
+         }
+ 
+         Log("Monitor %dx%d at %d,%d -> window %dx%d at %d,%d", bw, bh, bx, by, w, h, x, y);
+         return true;
+     }
+ 
+-    // ---------------------------------------------------------------- shared memory
+-
+-    constexpr uint32_t SHARED_MAGIC = 0x434F4F50; // 'COOP'
+-    constexpr uint32_t SHARED_VERSION = 2;
+-
+-    struct Slot
+-    {
+-        std::atomic<uint32_t> sequence;      // Odd while being written.
+-        std::atomic<uint64_t> heartbeatMs;
+-        uint32_t processId;
+-        FrameData frame;
+-    };
+-
+-    struct SharedBlock
+-    {
+-        uint32_t magic;
+-        uint32_t version;
+-        Slot slots[2];
+-    };
+-
+-    static SharedBlock* g_shared = nullptr;
+-    static bool g_sharedTried = false;
++    // ---------------------------------------------------------------- per-frame exchange
+ 
+     static FrameData g_localFrame{};
+-    static FrameData g_partnerFrame{};
+-    static bool g_partnerValid = false;
++    static FrameData g_partnerFrames[MAX_PLAYERS]{};
++    static bool g_partnerValid[MAX_PLAYERS]{};
++    static bool g_wasConnected[MAX_PLAYERS]{};
+     static uint32_t g_frameCounter = 0;
+-    static uint32_t g_lastPartnerFrameIndex = 0;
+-    static bool g_wasConnected = false;
+ 
+-    static uint64_t NowMs()
++    static size_t FrameBytes(uint32_t drawCount)
+     {
+-        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        return offsetof(FrameData, draws) + sizeof(DrawRecord) * std::min(drawCount, MAX_DRAWS);
+     }
+ 
+-    static void EnsureShared()
++    static void ReadPartner(int slot)
+     {
+-        if (g_sharedTried)
+-            return;
+-
+-        g_sharedTried = true;
++        auto& partner = g_shared->slots[slot];
++        uint64_t heartbeat = partner.heartbeatMs.load(std::memory_order_acquire);
++        bool connected = heartbeat != 0 && (NowMs() - heartbeat) < 1000;
+ 
+-#ifdef _WIN32
+-        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v2");
+-        if (!mapping)
++        if (connected)
+         {
+-            Log("CreateFileMapping failed (%lu)", GetLastError());
+-            return;
+-        }
++            for (int attempt = 0; attempt < 4; attempt++)
++            {
++                uint32_t s1 = partner.sequence.load(std::memory_order_acquire);
++                if (s1 & 1)
++                    continue;
+ 
+-        bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
++                std::atomic_thread_fence(std::memory_order_seq_cst);
++                uint32_t count = std::min(partner.frame.drawCount, MAX_DRAWS);
++                memcpy(&g_partnerFrames[slot], &partner.frame, FrameBytes(count));
++                std::atomic_thread_fence(std::memory_order_seq_cst);
+ 
+-        g_shared = reinterpret_cast<SharedBlock*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedBlock)));
+-        if (!g_shared)
++                uint32_t s2 = partner.sequence.load(std::memory_order_acquire);
++                if (s1 == s2)
++                {
++                    g_partnerFrames[slot].drawCount = std::min(g_partnerFrames[slot].drawCount, MAX_DRAWS);
++                    g_partnerValid[slot] = true;
++                    break;
++                }
++            }
++        }
++        else
+         {
+-            Log("MapViewOfFile failed (%lu)", GetLastError());
+-            return;
++            g_partnerValid[slot] = false;
+         }
+ 
+-        if (!existed || g_shared->magic != SHARED_MAGIC)
++        if (connected != g_wasConnected[slot])
+         {
+-            g_shared->magic = SHARED_MAGIC;
+-            g_shared->version = SHARED_VERSION;
++            Log(connected ? "Player %d connected." : "Player %d disconnected.", slot + 1);
++            g_wasConnected[slot] = connected;
+         }
+-
+-        g_shared->slots[LocalIndex()].processId = GetCurrentProcessId();
+-        Log("Shared memory %s (%zu bytes)", existed ? "opened" : "created", sizeof(SharedBlock));
+-#endif
+-    }
+-
+-    static size_t FrameBytes(uint32_t drawCount)
+-    {
+-        return offsetof(FrameData, draws) + sizeof(DrawRecord) * std::min(drawCount, MAX_DRAWS);
+     }
+ 
+     void OnFrameBoundary()
+@@ -302,60 +593,18 @@ namespace Coop
+             local.sequence.store(seq + 2, std::memory_order_release);
+             local.heartbeatMs.store(NowMs(), std::memory_order_release);
+ 
+-            // Take the partner's latest frame.
+-            auto& partner = g_shared->slots[PartnerIndex()];
+-            uint64_t heartbeat = partner.heartbeatMs.load(std::memory_order_acquire);
+-            bool connected = heartbeat != 0 && (NowMs() - heartbeat) < 1000;
+-
+-            if (connected)
++            // Take every partner's latest frame.
++            for (int slot = 0; slot < MAX_PLAYERS; slot++)
+             {
+-                for (int attempt = 0; attempt < 4; attempt++)
+-                {
+-                    uint32_t s1 = partner.sequence.load(std::memory_order_acquire);
+-                    if (s1 & 1)
+-                        continue;
+-
+-                    std::atomic_thread_fence(std::memory_order_seq_cst);
+-                    uint32_t count = std::min(partner.frame.drawCount, MAX_DRAWS);
+-                    memcpy(&g_partnerFrame, &partner.frame, FrameBytes(count));
+-                    std::atomic_thread_fence(std::memory_order_seq_cst);
+-
+-                    uint32_t s2 = partner.sequence.load(std::memory_order_acquire);
+-                    if (s1 == s2)
+-                    {
+-                        g_partnerFrame.drawCount = std::min(g_partnerFrame.drawCount, MAX_DRAWS);
+-                        g_partnerValid = true;
+-                        break;
+-                    }
+-                }
+-            }
+-            else
+-            {
+-                g_partnerValid = false;
+-            }
+-
+-            if (connected != g_wasConnected)
+-            {
+-                Log(connected ? "Partner connected." : "Partner disconnected.");
+-                g_wasConnected = connected;
++                if (slot != LocalIndex())
++                    ReadPartner(slot);
+             }
+         }
+ 
+         if ((g_frameCounter % 600) == 0)
+         {
+-            Log("frame %u: local Sonic draws %u, partner draws %u, replayed %u, unmatched %u",
+-                g_frameCounter, g_localFrame.drawCount, g_partnerValid ? g_partnerFrame.drawCount : 0,
+-                g_statReplayed, g_statUnmatched);
+-
+-            if (g_localFrame.drawCount > 0)
+-            {
+-                auto& d = g_localFrame.draws[0];
+-                auto f = [](uint32_t v) { v = ByteSwap(v); float r; memcpy(&r, &v, 4); return r; };
+-                Log("  first draw: ps %016llX start %u prims %u base %d | world T %.2f %.2f %.2f | bone0 T %.2f %.2f %.2f",
+-                    (unsigned long long)d.psHash, d.startIndex, d.primCount, d.baseVertexIndex,
+-                    f(d.world[12]), f(d.world[13]), f(d.world[14]),
+-                    f(d.palette[3]), f(d.palette[7]), f(d.palette[11]));
+-            }
++            Log("frame %u: local Sonic draws %u, partners connected %d, replayed %u, unmatched %u",
++                g_frameCounter, g_localFrame.drawCount, ConnectedPartnerCount(), g_statReplayed, g_statUnmatched);
+ 
+             g_statReplayed = 0;
+             g_statUnmatched = 0;
+@@ -369,13 +618,24 @@ namespace Coop
+         return g_localFrame;
+     }
+ 
+-    const FrameData* PartnerFrame()
++    const FrameData* PartnerFrame(int slot)
+     {
+-        return (g_partnerValid && !g_noPartner) ? &g_partnerFrame : nullptr;
++        if (g_noPartner || slot < 0 || slot >= MAX_PLAYERS || slot == LocalIndex())
++            return nullptr;
++
++        return g_partnerValid[slot] ? &g_partnerFrames[slot] : nullptr;
+     }
+ 
+-    bool IsPartnerConnected()
++    int ConnectedPartnerCount()
+     {
+-        return g_partnerValid;
++        int count = 0;
++
++        for (int slot = 0; slot < MAX_PLAYERS; slot++)
++        {
++            if (slot != LocalIndex() && g_partnerValid[slot])
++                count++;
++        }
++
++        return count;
+     }
+ }
+diff --git a/UnleashedRecomp/coop/coop.h b/UnleashedRecomp/coop/coop.h
+index e07d457..49357ce 100644
+--- a/UnleashedRecomp/coop/coop.h
++++ b/UnleashedRecomp/coop/coop.h
+@@ -1,26 +1,30 @@
+ #pragma once
+ 
+-// Two-instance split-screen co-op ("Nucleus style").
++// Split-screen co-op for up to 4 players ("Nucleus style").
+ //
+-// Two copies of the game run side by side, each in a borderless window that
+-// covers half of the monitor. Each instance reads one controller. The
+-// instances talk through a small block of named shared memory: every frame,
+-// each instance publishes the draw records of its own Sonic, and the other
+-// instance replays them with its own buffers so the partner Sonic appears
+-// in its world.
++// One copy of the game runs per player, each in a borderless window covering
++// its part of the monitor (halves for 2 players, quarters for 3-4). Each
++// instance reads one controller. The instances talk through a block of named
++// shared memory: every frame, each instance publishes the draw records of its
++// own Sonic, and every other instance replays them with its own buffers so
++// all partner Sonics appear in its world.
+ 
+ #include <cstdint>
+ 
+ namespace Coop
+ {
+-    inline int g_player = 0;            // 0 = co-op off, otherwise 1 or 2.
+-    inline int g_padIndex = -1;         // Controller ordinal this instance reads (-1 = none).
+-    inline bool g_splitVertical = false;// false = top/bottom, true = left/right.
++    constexpr int MAX_PLAYERS = 4;
++
++    inline int g_player = 0;            // 0 = co-op off, otherwise 1..4.
++    inline int g_playerCount = 0;       // Total players (2..4). Decides the window layout.
++    inline int g_slot = -1;             // Screen slot override (-1 = from player number).
++    inline int g_padIndex = -1;         // Controller ordinal this instance reads (-1 = claim / remembered).
++    inline bool g_padForced = false;    // --pad given on the command line.
++    inline bool g_splitVertical = false;// 2 players: false = top/bottom, true = left/right.
+     inline int g_display = 0;
+     inline bool g_noPartner = false;    // Debug: disable partner rendering.
+ 
+     inline bool IsActive() { return g_player != 0; }
+-    inline int PartnerIndex() { return g_player == 1 ? 1 : 0; }
+     inline int LocalIndex() { return g_player - 1; }
+ 
+     void ParseArgs(int argc, char* argv[]);
+@@ -29,6 +33,14 @@ namespace Coop
+     bool GetWindowRect(int& x, int& y, int& w, int& h); // Needs SDL video initialised.
+     void Log(const char* fmt, ...);
+ 
++    // ---- Controllers ----
++
++    // Decides whether a controller (by its ordinal among open controllers and
++    // its device path) belongs to this instance. A controller that is not
++    // claimed by anyone can be claimed by pressing a button on it.
++    bool OwnsController(int ordinal, const char* path, bool buttonPressed);
++    bool HasRememberedController();
++
+     // ---- Shared draw records ----
+ 
+     constexpr uint32_t MAX_DRAWS = 128;
+@@ -56,10 +68,10 @@ namespace Coop
+     };
+ 
+     // Render thread only.
+-    void OnFrameBoundary();              // Publish the finished local frame, grab the partner's latest.
+-    FrameData& LocalFrame();             // Frame currently being recorded.
+-    const FrameData* PartnerFrame();     // Latest partner frame, or nullptr if partner is absent.
+-    bool IsPartnerConnected();
++    void OnFrameBoundary();                  // Publish the finished local frame, grab every partner's latest.
++    FrameData& LocalFrame();                 // Frame currently being recorded.
++    const FrameData* PartnerFrame(int slot); // Latest frame of player slot (0..3), or nullptr if absent / local.
++    int ConnectedPartnerCount();
+ 
+     // Stats for the log.
+     inline uint32_t g_statReplayed = 0;
+diff --git a/UnleashedRecomp/gpu/video.cpp b/UnleashedRecomp/gpu/video.cpp
+index c40acf1..7761e6e 100644
+--- a/UnleashedRecomp/gpu/video.cpp
++++ b/UnleashedRecomp/gpu/video.cpp
+@@ -4789,45 +4789,58 @@ static void CoopRecordAndReplay(uint32_t startIndex, uint32_t primCount, int32_t
+         Coop::g_statRecorded++;
+     }
+ 
+-    auto partner = Coop::PartnerFrame();
+-    if (partner == nullptr)
+-        return;
++    uint32_t savedWorld[Coop::WORLD_WORDS];
++    uint32_t savedPalette[Coop::PALETTE_WORDS];
++    bool saved = false;
+ 
+-    const Coop::DrawRecord* match = nullptr;
+-    for (uint32_t i = 0; i < partner->drawCount; i++)
++    // Draw the same piece of Sonic once for every connected partner, with that partner's transforms.
++    for (int slot = 0; slot < Coop::MAX_PLAYERS; slot++)
+     {
+-        auto& d = partner->draws[i];
+-        if (d.psHash == psHash && d.startIndex == startIndex && d.primCount == primCount &&
+-            d.baseVertexIndex == baseVertexIndex && d.occurrence == occurrence)
++        auto partner = Coop::PartnerFrame(slot);
++        if (partner == nullptr)
++            continue;
++
++        const Coop::DrawRecord* match = nullptr;
++        for (uint32_t i = 0; i < partner->drawCount; i++)
+         {
+-            match = &d;
+-            break;
++            auto& d = partner->draws[i];
++            if (d.psHash == psHash && d.startIndex == startIndex && d.primCount == primCount &&
++                d.baseVertexIndex == baseVertexIndex && d.occurrence == occurrence)
++            {
++                match = &d;
++                break;
++            }
+         }
+-    }
+ 
+-    if (match == nullptr)
+-    {
+-        Coop::g_statUnmatched++;
+-        return;
+-    }
++        if (match == nullptr)
++        {
++            Coop::g_statUnmatched++;
++            continue;
++        }
+ 
+-    uint32_t savedWorld[Coop::WORLD_WORDS];
+-    uint32_t savedPalette[Coop::PALETTE_WORDS];
+-    memcpy(savedWorld, worldConstants, sizeof(savedWorld));
+-    memcpy(savedPalette, paletteConstants, sizeof(savedPalette));
++        if (!saved)
++        {
++            memcpy(savedWorld, worldConstants, sizeof(savedWorld));
++            memcpy(savedPalette, paletteConstants, sizeof(savedPalette));
++            saved = true;
++        }
+ 
+-    memcpy(worldConstants, match->world, sizeof(savedWorld));
+-    memcpy(paletteConstants, match->palette, sizeof(savedPalette));
+-    g_dirtyStates.vertexShaderConstants = true;
++        memcpy(worldConstants, match->world, sizeof(savedWorld));
++        memcpy(paletteConstants, match->palette, sizeof(savedPalette));
++        g_dirtyStates.vertexShaderConstants = true;
+ 
+-    FlushRenderStateForRenderThread();
+-    g_commandLists[g_frame]->drawIndexedInstanced(primCount, 1, startIndex, baseVertexIndex, 0);
++        FlushRenderStateForRenderThread();
++        g_commandLists[g_frame]->drawIndexedInstanced(primCount, 1, startIndex, baseVertexIndex, 0);
+ 
+-    memcpy(worldConstants, savedWorld, sizeof(savedWorld));
+-    memcpy(paletteConstants, savedPalette, sizeof(savedPalette));
+-    g_dirtyStates.vertexShaderConstants = true;
++        Coop::g_statReplayed++;
++    }
+ 
+-    Coop::g_statReplayed++;
++    if (saved)
++    {
++        memcpy(worldConstants, savedWorld, sizeof(savedWorld));
++        memcpy(paletteConstants, savedPalette, sizeof(savedPalette));
++        g_dirtyStates.vertexShaderConstants = true;
++    }
+ }
+ 
+ static void ProcDrawIndexedPrimitive(const RenderCommand& cmd)
+diff --git a/UnleashedRecomp/hid/driver/sdl_hid.cpp b/UnleashedRecomp/hid/driver/sdl_hid.cpp
+index 88eaeea..80902d1 100644
+--- a/UnleashedRecomp/hid/driver/sdl_hid.cpp
++++ b/UnleashedRecomp/hid/driver/sdl_hid.cpp
+@@ -181,15 +181,15 @@ inline Controller* FindController(int which)
+     return nullptr;
+ }
+ 
+-// In co-op, each instance only listens to one controller, picked by its
+-// ordinal among the connected controllers (sorted by the order SDL opened them,
+-// which is the same in both instances).
+-static bool IsCoopController(const Controller* controller)
++// In co-op, each instance only listens to one controller: the one remembered
++// for its player in coop_pads.ini, the one it claims by a button press, or the
++// one picked by --pad (ordinal among open controllers, sorted by SDL id).
++static bool IsCoopController(const Controller* controller, bool buttonPressed = false)
+ {
+     if (!Coop::IsActive())
+         return true;
+ 
+-    if (Coop::g_padIndex < 0 || !controller || !controller->controller)
++    if (!controller || !controller->controller)
+         return false;
+ 
+     std::vector<SDL_JoystickID> ids;
+@@ -202,7 +202,9 @@ static bool IsCoopController(const Controller* controller)
+ 
+     std::sort(ids.begin(), ids.end());
+ 
+-    return size_t(Coop::g_padIndex) < ids.size() && ids[Coop::g_padIndex] == controller->id;
++    int ordinal = int(std::find(ids.begin(), ids.end(), controller->id) - ids.begin());
++
++    return Coop::OwnsController(ordinal, SDL_GameControllerPath(controller->controller), buttonPressed);
+ }
+ 
+ static void LogCoopControllers()
+@@ -213,7 +215,10 @@ static void LogCoopControllers()
+     for (auto& c : g_controllers)
+     {
+         if (c.controller)
+-            Coop::Log("Controller id %d \"%s\" -> %s", c.id, c.GetControllerName(), IsCoopController(&c) ? "THIS PLAYER" : "other player");
++        {
++            const char* path = SDL_GameControllerPath(c.controller);
++            Coop::Log("Controller id %d \"%s\" key %s -> %s", c.id, c.GetControllerName(), path ? path : "?", IsCoopController(&c) ? "THIS PLAYER" : "not this player");
++        }
+     }
+ }
+ 
+@@ -299,7 +304,7 @@ int HID_OnSDLEvent(void*, SDL_Event* event)
+             if (!controller)
+                 break;
+ 
+-            if (!IsCoopController(controller))
++            if (!IsCoopController(controller, event->type == SDL_CONTROLLERBUTTONDOWN))
+                 break;
+ 
+             if (event->type == SDL_CONTROLLERAXISMOTION)
+-- 
+2.43.0
+

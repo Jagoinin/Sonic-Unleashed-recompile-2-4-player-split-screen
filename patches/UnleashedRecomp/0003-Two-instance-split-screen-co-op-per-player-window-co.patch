@@ -1,0 +1,955 @@
+From 2b2b9a4793dc5e4976fe187d2db84a707535f34b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 11 Oct 2026 13:59:10 -0400
+Subject: [PATCH 03/11] Two-instance split-screen co-op: per-player
+ window/controller, shared-memory partner Sonic rendering
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GoUV7kt7qyeHJbc5tXho3j
+---
+ UnleashedRecomp/CMakeLists.txt         |   5 +
+ UnleashedRecomp/coop/coop.cpp          | 381 +++++++++++++++++++++++++
+ UnleashedRecomp/coop/coop.h            |  68 +++++
+ UnleashedRecomp/gpu/video.cpp          | 168 +++++++++++
+ UnleashedRecomp/hid/driver/sdl_hid.cpp |  44 +++
+ UnleashedRecomp/hid/hid.cpp            |   3 +-
+ UnleashedRecomp/main.cpp               |   5 +
+ UnleashedRecomp/ui/game_window.cpp     |  38 ++-
+ UnleashedRecomp/user/config.cpp        |   5 +
+ 9 files changed, 713 insertions(+), 4 deletions(-)
+ create mode 100644 UnleashedRecomp/coop/coop.cpp
+ create mode 100644 UnleashedRecomp/coop/coop.h
+
+diff --git a/UnleashedRecomp/CMakeLists.txt b/UnleashedRecomp/CMakeLists.txt
+index 104eabf..575e09c 100644
+--- a/UnleashedRecomp/CMakeLists.txt
++++ b/UnleashedRecomp/CMakeLists.txt
+@@ -192,6 +192,10 @@ set(UNLEASHED_RECOMP_MOD_CXX_SOURCES
+     "mod/mod_loader.cpp"
+ )
+ 
++set(UNLEASHED_RECOMP_COOP_CXX_SOURCES
++    "coop/coop.cpp"
++)
++
+ set(UNLEASHED_RECOMP_THIRDPARTY_SOURCES
+     "${UNLEASHED_RECOMP_THIRDPARTY_ROOT}/imgui/backends/imgui_impl_sdl2.cpp"
+     "${UNLEASHED_RECOMP_THIRDPARTY_ROOT}/imgui/imgui.cpp"
+@@ -242,6 +246,7 @@ set(UNLEASHED_RECOMP_CXX_SOURCES
+     ${UNLEASHED_RECOMP_INSTALL_CXX_SOURCES}
+     ${UNLEASHED_RECOMP_USER_CXX_SOURCES}
+     ${UNLEASHED_RECOMP_MOD_CXX_SOURCES}
++    ${UNLEASHED_RECOMP_COOP_CXX_SOURCES}
+     ${UNLEASHED_RECOMP_THIRDPARTY_SOURCES}
+ )
+ 
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+new file mode 100644
+index 0000000..04ad6b3
+--- /dev/null
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -0,0 +1,381 @@
++#include <stdafx.h>
++#include "coop.h"
++#include <user/config.h>
++#include <user/paths.h>
++#include <os/process.h>
++#include <cstdarg>
++#include <atomic>
++
++extern std::filesystem::path g_userPath;
++
++namespace Coop
++{
++    // ---------------------------------------------------------------- logging
++
++    static std::mutex g_logMutex;
++    static FILE* g_logFile = nullptr;
++
++    void Log(const char* fmt, ...)
++    {
++        if (!IsActive())
++            return;
++
++        std::lock_guard lock(g_logMutex);
++
++        if (!g_logFile)
++        {
++            auto path = os::process::GetExecutableRoot() / fmt::format("coop_p{}.log", g_player);
++#ifdef _WIN32
++            g_logFile = _wfopen(path.c_str(), L"w");
++#else
++            g_logFile = fopen(path.c_str(), "w");
++#endif
++            if (!g_logFile)
++                return;
++        }
++
++        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        fprintf(g_logFile, "[%10lld] ", (long long)ms);
++
++        va_list args;
++        va_start(args, fmt);
++        vfprintf(g_logFile, fmt, args);
++        va_end(args);
++
++        fputc('\n', g_logFile);
++        fflush(g_logFile);
++    }
++
++    // ---------------------------------------------------------------- startup
++
++    void ParseArgs(int argc, char* argv[])
++    {
++        bool padSet = false;
++
++        for (int i = 1; i < argc; i++)
++        {
++            auto next = [&]() -> const char* { return (i + 1) < argc ? argv[++i] : nullptr; };
++
++            if (strcmp(argv[i], "--player") == 0)
++            {
++                if (auto v = next())
++                    g_player = std::clamp(atoi(v), 1, 2);
++            }
++            else if (strcmp(argv[i], "--pad") == 0)
++            {
++                if (auto v = next())
++                {
++                    g_padIndex = atoi(v);
++                    padSet = true;
++                }
++            }
++            else if (strcmp(argv[i], "--split") == 0)
++            {
++                if (auto v = next())
++                    g_splitVertical = (strcmp(v, "vertical") == 0 || strcmp(v, "v") == 0);
++            }
++            else if (strcmp(argv[i], "--display") == 0)
++            {
++                if (auto v = next())
++                    g_display = std::max(0, atoi(v));
++            }
++            else if (strcmp(argv[i], "--no-partner") == 0)
++            {
++                g_noPartner = true;
++            }
++        }
++
++        if (g_player != 0 && !padSet)
++            g_padIndex = g_player - 1;
++
++        if (g_player != 0)
++        {
++            Log("Co-op instance: player %d, controller ordinal %d, split %s, display %d",
++                g_player, g_padIndex, g_splitVertical ? "left/right" : "top/bottom", g_display);
++        }
++    }
++
++    void SetupUserPath()
++    {
++        if (g_player != 2)
++            return;
++
++        std::error_code ec;
++        auto parent = g_userPath;
++        auto own = parent / "coop_p2";
++
++        std::filesystem::create_directories(own / "save", ec);
++
++        // Player 2 always starts from player 1's settings and save, so both
++        // instances have the same unlocks and graphics options.
++        if (std::filesystem::exists(parent / "config.toml"))
++            std::filesystem::copy_file(parent / "config.toml", own / "config.toml", std::filesystem::copy_options::overwrite_existing, ec);
++
++        if (std::filesystem::exists(parent / "save"))
++        {
++            for (auto& entry : std::filesystem::directory_iterator(parent / "save", ec))
++            {
++                if (entry.is_regular_file())
++                    std::filesystem::copy_file(entry.path(), own / "save" / entry.path().filename(), std::filesystem::copy_options::overwrite_existing, ec);
++            }
++        }
++
++        g_userPath = own;
++        Log("Player 2 user path: %s", own.string().c_str());
++    }
++
++    void ApplyConfigOverrides()
++    {
++        if (!IsActive())
++            return;
++
++        Config::Fullscreen = false;
++        Config::WindowState = EWindowState::Normal;
++        Config::AllowBackgroundInput = true;
++
++        // Only one instance plays music, otherwise both tracks play on top of each other slightly out of sync.
++        if (g_player == 2)
++            Config::MusicVolume = 0.0f;
++    }
++
++    bool GetWindowRect(int& x, int& y, int& w, int& h)
++    {
++        int bx = 0, by = 0, bw = 0, bh = 0;
++        bool found = false;
++
++#ifdef _WIN32
++        // Query Win32 directly: SDL caches display bounds from before the process became DPI aware.
++        struct EnumData { int target; int index; RECT rect; bool found; } data{ g_display, 0, {}, false };
++
++        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM param) -> BOOL
++            {
++                auto& d = *reinterpret_cast<EnumData*>(param);
++                MONITORINFO info{ sizeof(MONITORINFO) };
++
++                if (GetMonitorInfoW(monitor, &info))
++                {
++                    bool isPrimary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
++
++                    // Display 0 is always the primary monitor.
++                    if ((d.target == 0 && isPrimary) || (d.target != 0 && d.index == d.target))
++                    {
++                        d.rect = info.rcMonitor;
++                        d.found = true;
++                        return FALSE;
++                    }
++                }
++
++                d.index++;
++                return TRUE;
++            }, reinterpret_cast<LPARAM>(&data));
++
++        if (data.found)
++        {
++            bx = data.rect.left;
++            by = data.rect.top;
++            bw = data.rect.right - data.rect.left;
++            bh = data.rect.bottom - data.rect.top;
++            found = true;
++        }
++#endif
++
++        if (!found)
++        {
++            SDL_Rect bounds;
++            if (SDL_GetDisplayBounds(g_display, &bounds) != 0 && SDL_GetDisplayBounds(0, &bounds) != 0)
++                return false;
++
++            bx = bounds.x; by = bounds.y; bw = bounds.w; bh = bounds.h;
++        }
++
++        int slot = g_player - 1;
++
++        if (g_splitVertical)
++        {
++            w = bw / 2;
++            h = bh;
++            x = bx + slot * w;
++            y = by;
++        }
++        else
++        {
++            w = bw;
++            h = bh / 2;
++            x = bx;
++            y = by + slot * h;
++        }
++
++        Log("Monitor %dx%d at %d,%d -> window %dx%d at %d,%d", bw, bh, bx, by, w, h, x, y);
++        return true;
++    }
++
++    // ---------------------------------------------------------------- shared memory
++
++    constexpr uint32_t SHARED_MAGIC = 0x434F4F50; // 'COOP'
++    constexpr uint32_t SHARED_VERSION = 2;
++
++    struct Slot
++    {
++        std::atomic<uint32_t> sequence;      // Odd while being written.
++        std::atomic<uint64_t> heartbeatMs;
++        uint32_t processId;
++        FrameData frame;
++    };
++
++    struct SharedBlock
++    {
++        uint32_t magic;
++        uint32_t version;
++        Slot slots[2];
++    };
++
++    static SharedBlock* g_shared = nullptr;
++    static bool g_sharedTried = false;
++
++    static FrameData g_localFrame{};
++    static FrameData g_partnerFrame{};
++    static bool g_partnerValid = false;
++    static uint32_t g_frameCounter = 0;
++    static uint32_t g_lastPartnerFrameIndex = 0;
++    static bool g_wasConnected = false;
++
++    static uint64_t NowMs()
++    {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    static void EnsureShared()
++    {
++        if (g_sharedTried)
++            return;
++
++        g_sharedTried = true;
++
++#ifdef _WIN32
++        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedBlock), L"Local\\UnleashedRecompCoop_v2");
++        if (!mapping)
++        {
++            Log("CreateFileMapping failed (%lu)", GetLastError());
++            return;
++        }
++
++        bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
++
++        g_shared = reinterpret_cast<SharedBlock*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedBlock)));
++        if (!g_shared)
++        {
++            Log("MapViewOfFile failed (%lu)", GetLastError());
++            return;
++        }
++
++        if (!existed || g_shared->magic != SHARED_MAGIC)
++        {
++            g_shared->magic = SHARED_MAGIC;
++            g_shared->version = SHARED_VERSION;
++        }
++
++        g_shared->slots[LocalIndex()].processId = GetCurrentProcessId();
++        Log("Shared memory %s (%zu bytes)", existed ? "opened" : "created", sizeof(SharedBlock));
++#endif
++    }
++
++    static size_t FrameBytes(uint32_t drawCount)
++    {
++        return offsetof(FrameData, draws) + sizeof(DrawRecord) * std::min(drawCount, MAX_DRAWS);
++    }
++
++    void OnFrameBoundary()
++    {
++        EnsureShared();
++
++        g_localFrame.frameIndex = ++g_frameCounter;
++
++        if (g_shared)
++        {
++            // Publish the frame that just finished.
++            auto& local = g_shared->slots[LocalIndex()];
++            uint32_t seq = local.sequence.load(std::memory_order_relaxed);
++            local.sequence.store(seq + 1, std::memory_order_release);
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            memcpy(&local.frame, &g_localFrame, FrameBytes(g_localFrame.drawCount));
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            local.sequence.store(seq + 2, std::memory_order_release);
++            local.heartbeatMs.store(NowMs(), std::memory_order_release);
++
++            // Take the partner's latest frame.
++            auto& partner = g_shared->slots[PartnerIndex()];
++            uint64_t heartbeat = partner.heartbeatMs.load(std::memory_order_acquire);
++            bool connected = heartbeat != 0 && (NowMs() - heartbeat) < 1000;
++
++            if (connected)
++            {
++                for (int attempt = 0; attempt < 4; attempt++)
++                {
++                    uint32_t s1 = partner.sequence.load(std::memory_order_acquire);
++                    if (s1 & 1)
++                        continue;
++
++                    std::atomic_thread_fence(std::memory_order_seq_cst);
++                    uint32_t count = std::min(partner.frame.drawCount, MAX_DRAWS);
++                    memcpy(&g_partnerFrame, &partner.frame, FrameBytes(count));
++                    std::atomic_thread_fence(std::memory_order_seq_cst);
++
++                    uint32_t s2 = partner.sequence.load(std::memory_order_acquire);
++                    if (s1 == s2)
++                    {
++                        g_partnerFrame.drawCount = std::min(g_partnerFrame.drawCount, MAX_DRAWS);
++                        g_partnerValid = true;
++                        break;
++                    }
++                }
++            }
++            else
++            {
++                g_partnerValid = false;
++            }
++
++            if (connected != g_wasConnected)
++            {
++                Log(connected ? "Partner connected." : "Partner disconnected.");
++                g_wasConnected = connected;
++            }
++        }
++
++        if ((g_frameCounter % 600) == 0)
++        {
++            Log("frame %u: local Sonic draws %u, partner draws %u, replayed %u, unmatched %u",
++                g_frameCounter, g_localFrame.drawCount, g_partnerValid ? g_partnerFrame.drawCount : 0,
++                g_statReplayed, g_statUnmatched);
++
++            if (g_localFrame.drawCount > 0)
++            {
++                auto& d = g_localFrame.draws[0];
++                auto f = [](uint32_t v) { v = ByteSwap(v); float r; memcpy(&r, &v, 4); return r; };
++                Log("  first draw: ps %016llX start %u prims %u base %d | world T %.2f %.2f %.2f | bone0 T %.2f %.2f %.2f",
++                    (unsigned long long)d.psHash, d.startIndex, d.primCount, d.baseVertexIndex,
++                    f(d.world[12]), f(d.world[13]), f(d.world[14]),
++                    f(d.palette[3]), f(d.palette[7]), f(d.palette[11]));
++            }
++
++            g_statReplayed = 0;
++            g_statUnmatched = 0;
++        }
++
++        g_localFrame.drawCount = 0;
++    }
++
++    FrameData& LocalFrame()
++    {
++        return g_localFrame;
++    }
++
++    const FrameData* PartnerFrame()
++    {
++        return (g_partnerValid && !g_noPartner) ? &g_partnerFrame : nullptr;
++    }
++
++    bool IsPartnerConnected()
++    {
++        return g_partnerValid;
++    }
++}
+diff --git a/UnleashedRecomp/coop/coop.h b/UnleashedRecomp/coop/coop.h
+new file mode 100644
+index 0000000..e07d457
+--- /dev/null
++++ b/UnleashedRecomp/coop/coop.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++// Two-instance split-screen co-op ("Nucleus style").
++//
++// Two copies of the game run side by side, each in a borderless window that
++// covers half of the monitor. Each instance reads one controller. The
++// instances talk through a small block of named shared memory: every frame,
++// each instance publishes the draw records of its own Sonic, and the other
++// instance replays them with its own buffers so the partner Sonic appears
++// in its world.
++
++#include <cstdint>
++
++namespace Coop
++{
++    inline int g_player = 0;            // 0 = co-op off, otherwise 1 or 2.
++    inline int g_padIndex = -1;         // Controller ordinal this instance reads (-1 = none).
++    inline bool g_splitVertical = false;// false = top/bottom, true = left/right.
++    inline int g_display = 0;
++    inline bool g_noPartner = false;    // Debug: disable partner rendering.
++
++    inline bool IsActive() { return g_player != 0; }
++    inline int PartnerIndex() { return g_player == 1 ? 1 : 0; }
++    inline int LocalIndex() { return g_player - 1; }
++
++    void ParseArgs(int argc, char* argv[]);
++    void SetupUserPath();        // Call before Config::Load.
++    void ApplyConfigOverrides(); // Call after Config::Load.
++    bool GetWindowRect(int& x, int& y, int& w, int& h); // Needs SDL video initialised.
++    void Log(const char* fmt, ...);
++
++    // ---- Shared draw records ----
++
++    constexpr uint32_t MAX_DRAWS = 128;
++    constexpr uint32_t WORLD_WORDS = 16;          // c8-c11
++    constexpr uint32_t PALETTE_WORDS = 75 * 4;    // c28-c102
++    constexpr uint32_t WORLD_REGISTER = 8;
++    constexpr uint32_t PALETTE_REGISTER = 28;
++
++    struct DrawRecord
++    {
++        uint64_t psHash;
++        uint32_t startIndex;
++        uint32_t primCount;
++        int32_t baseVertexIndex;
++        uint32_t occurrence;
++        uint32_t world[WORLD_WORDS];       // Raw guest (big-endian) words.
++        uint32_t palette[PALETTE_WORDS];   // Raw guest (big-endian) words.
++    };
++
++    struct FrameData
++    {
++        uint32_t frameIndex;
++        uint32_t drawCount;
++        DrawRecord draws[MAX_DRAWS];
++    };
++
++    // Render thread only.
++    void OnFrameBoundary();              // Publish the finished local frame, grab the partner's latest.
++    FrameData& LocalFrame();             // Frame currently being recorded.
++    const FrameData* PartnerFrame();     // Latest partner frame, or nullptr if partner is absent.
++    bool IsPartnerConnected();
++
++    // Stats for the log.
++    inline uint32_t g_statReplayed = 0;
++    inline uint32_t g_statRecorded = 0;
++    inline uint32_t g_statUnmatched = 0;
++}
+diff --git a/UnleashedRecomp/gpu/video.cpp b/UnleashedRecomp/gpu/video.cpp
+index a9edd0b..c40acf1 100644
+--- a/UnleashedRecomp/gpu/video.cpp
++++ b/UnleashedRecomp/gpu/video.cpp
+@@ -26,6 +26,7 @@
+ #include <ui/message_window.h>
+ #include <ui/options_menu.h>
+ #include <ui/game_window.h>
++#include <coop/coop.h>
+ #include <ui/black_bar.h>
+ #include <patches/aspect_ratio_patches.h>
+ #include <user/config.h>
+@@ -3004,6 +3005,9 @@ static void ProcBeginCommandList(const RenderCommand& cmd)
+ {
+     DestructTempResources();
+     BeginCommandList();
++
++    if (Coop::IsActive())
++        Coop::OnFrameBoundary();
+ }
+ 
+ static GuestSurface* GetBackBuffer() 
+@@ -4665,6 +4669,167 @@ static void DrawIndexedPrimitive(GuestDevice* device, uint32_t primitiveType, in
+     queue.submit();
+ }
+ 
++// ---- Co-op partner rendering ----
++// Pixel shaders used by Sonic's materials (SonicSkin/Cloth/Eye/Enamel/Metal, all variants).
++static const ankerl::unordered_dense::set<uint64_t> g_coopSonicPixelShaders =
++{
++    0x31F290664FEF4378, // SonicCloth_ds@@.xpu
++    0x5537B953CE1011AF, // SonicCloth_ds@@_NoGI.xpu
++    0x9B7A67B2C06C2DB0, // SonicCloth_ds@@_NoLight.xpu
++    0xC79D0E102A3FFB8F, // SonicCloth_ds@@_NoLight_NoGI.xpu
++    0xF892B8D6DD7145EB, // SonicCloth_dsn@@.xpu
++    0x32F1C563BC462828, // SonicCloth_dsn@@_NoGI.xpu
++    0x890D6226D2C555F4, // SonicCloth_dsn@@_NoLight.xpu
++    0x2030A76DE52D2BC8, // SonicCloth_dsn@@_NoLight_NoGI.xpu
++    0xE62E165A1DDE0454, // SonicEnamel_dspe@@.xpu
++    0x34B6862F8C2ACBC1, // SonicEnamel_dspe@@_NoGI.xpu
++    0x5ED081BE0BE1431, // SonicEnamel_dspe@@_NoLight.xpu
++    0xC20C57C8A207D13E, // SonicEnamel_dspe@@_NoLight_NoGI.xpu
++    0xC9F9518451D27730, // SonicEnamel_dspe@c@.xpu
++    0xBB2BBFA97E37E2D7, // SonicEnamel_dspe@c@_NoGI.xpu
++    0x58E52C9901CFE861, // SonicEnamel_dspe@c@_NoLight.xpu
++    0x24632ABFF8D7C268, // SonicEnamel_dspe@c@_NoLight_NoGI.xpu
++    0x1D380B40FE2B0AB4, // SonicEnamel_dspne@@.xpu
++    0x47048D1003ECAA39, // SonicEnamel_dspne@@_NoGI.xpu
++    0xEB04658E4E1E3314, // SonicEnamel_dspne@@_NoLight.xpu
++    0xD8A580A6287635A5, // SonicEnamel_dspne@@_NoLight_NoGI.xpu
++    0x9A0A5C95D7725915, // SonicEnamel_dspne@c@.xpu
++    0x566B0E341437E03A, // SonicEnamel_dspne@c@_NoGI.xpu
++    0x42ED404104D554A, // SonicEnamel_dspne@c@_NoLight.xpu
++    0xAB519FCF0A4F22CC, // SonicEnamel_dspne@c@_NoLight_NoGI.xpu
++    0xF8D5AA84B0B3FE7, // SonicEye_dpe@@.xpu
++    0x76461CE24FFF173, // SonicEye_dpe@@_NoGI.xpu
++    0xB81A11F501434346, // SonicEye_dpe@@_NoLight.xpu
++    0xA4F51BDF0184D15B, // SonicEye_dpe@@_NoLight_NoGI.xpu
++    0xA15EA2DE4D37774A, // SonicEye_dpe@c@.xpu
++    0x38AAA3BE21EE8F17, // SonicEye_dpe@c@_NoGI.xpu
++    0x764F5259D4BF7DDA, // SonicEye_dpe@c@_NoLight.xpu
++    0x384975468EA21188, // SonicEye_dpe@c@_NoLight_NoGI.xpu
++    0x4860E71D54AE300F, // SonicEye_dpne@@.xpu
++    0x9A15739105D7C938, // SonicEye_dpne@@_NoGI.xpu
++    0x6F70AB12D0FC3C3A, // SonicEye_dpne@@_NoLight.xpu
++    0x3F3DE21F7F0B6E1E, // SonicEye_dpne@@_NoLight_NoGI.xpu
++    0x6D72F1488C2F60, // SonicEye_dpne@c@.xpu
++    0x60F640A97E884F93, // SonicEye_dpne@c@_NoGI.xpu
++    0x5A15BADB6D79D028, // SonicEye_dpne@c@_NoLight.xpu
++    0xF0518B73B46FB381, // SonicEye_dpne@c@_NoLight_NoGI.xpu
++    0xCDE2D2BA3713C2BB, // SonicMetal_dpe@@.xpu
++    0xA9B7061DA1E8EF05, // SonicMetal_dpe@@_NoGI.xpu
++    0x3ABFB88446E9DDF9, // SonicMetal_dpe@@_NoLight.xpu
++    0x40A0AC18EED2C9CE, // SonicMetal_dpe@@_NoLight_NoGI.xpu
++    0xCF261FA346FA434, // SonicMetal_dpe@c@.xpu
++    0xE7D021B2EA48123A, // SonicMetal_dpe@c@_NoGI.xpu
++    0x9FE72559772CD6D9, // SonicMetal_dpe@c@_NoLight.xpu
++    0x66AF50618E018888, // SonicMetal_dpe@c@_NoLight_NoGI.xpu
++    0x107D1F10D7EFDB6E, // SonicMetal_dpne@@.xpu
++    0xC66491753C37BBF0, // SonicMetal_dpne@@_NoGI.xpu
++    0xE005F7A6374654C7, // SonicMetal_dpne@@_NoLight.xpu
++    0xB2D6AB5AAE06DE0D, // SonicMetal_dpne@@_NoLight_NoGI.xpu
++    0x554204642044FBD2, // SonicMetal_dpne@c@.xpu
++    0xA8E922E47B151211, // SonicMetal_dpne@c@_NoGI.xpu
++    0x89A7D5A98355E9D6, // SonicMetal_dpne@c@_NoLight.xpu
++    0x6BA6B41E1D2A5C62, // SonicMetal_dpne@c@_NoLight_NoGI.xpu
++    0x902176ED2037F8B6, // SonicSkin_dnf@@.xpu
++    0x6AAA62326BB7D062, // SonicSkin_dnf@@_NoGI.xpu
++    0x4843F7E83216AE6B, // SonicSkin_dnf@@_NoLight.xpu
++    0x4493BB6F3315A6CA, // SonicSkin_dnf@@_NoLight_NoGI.xpu
++    0xE50B036B8266AA05, // SonicSkin_dspf@@.xpu
++    0x9721346C08BDC9B9, // SonicSkin_dspf@@_NoGI.xpu
++    0x8541AE4D878B3705, // SonicSkin_dspf@@_NoLight.xpu
++    0xC1FB51F87C449443, // SonicSkin_dspf@@_NoLight_NoGI.xpu
++    0x5A825721A94A627B, // SonicSkin_dspnf@@.xpu
++    0x9F433575C1202FE1, // SonicSkin_dspnf@@_NoGI.xpu
++    0xA0A2641E42FE87B4, // SonicSkin_dspnf@@_NoLight.xpu
++    0x5E1D8232C332A80B, // SonicSkin_dspnf@@_NoLight_NoGI.xpu
++};
++
++static bool CoopIsSonicDraw(uint64_t& hash)
++{
++    auto shader = g_pipelineState.pixelShader;
++    if (shader == nullptr || shader->shaderCacheEntry == nullptr)
++        return false;
++
++    hash = shader->shaderCacheEntry->hash;
++    return g_coopSonicPixelShaders.contains(hash);
++}
++
++// Records every local Sonic draw, then draws it again with the partner's world
++// and bone matrices. Both instances load the same Sonic model, so the local
++// vertex/index buffers, textures and material constants match the partner's;
++// only the transforms differ.
++static void CoopRecordAndReplay(uint32_t startIndex, uint32_t primCount, int32_t baseVertexIndex)
++{
++    uint64_t psHash;
++    if (!CoopIsSonicDraw(psHash))
++        return;
++
++    auto& local = Coop::LocalFrame();
++
++    uint32_t occurrence = 0;
++    for (uint32_t i = 0; i < local.drawCount; i++)
++    {
++        auto& d = local.draws[i];
++        if (d.psHash == psHash && d.startIndex == startIndex && d.primCount == primCount && d.baseVertexIndex == baseVertexIndex)
++            occurrence++;
++    }
++
++    uint32_t* worldConstants = &g_vertexShaderConstants[Coop::WORLD_REGISTER * 4];
++    uint32_t* paletteConstants = &g_vertexShaderConstants[Coop::PALETTE_REGISTER * 4];
++
++    if (local.drawCount < Coop::MAX_DRAWS)
++    {
++        auto& d = local.draws[local.drawCount++];
++        d.psHash = psHash;
++        d.startIndex = startIndex;
++        d.primCount = primCount;
++        d.baseVertexIndex = baseVertexIndex;
++        d.occurrence = occurrence;
++        memcpy(d.world, worldConstants, sizeof(d.world));
++        memcpy(d.palette, paletteConstants, sizeof(d.palette));
++        Coop::g_statRecorded++;
++    }
++
++    auto partner = Coop::PartnerFrame();
++    if (partner == nullptr)
++        return;
++
++    const Coop::DrawRecord* match = nullptr;
++    for (uint32_t i = 0; i < partner->drawCount; i++)
++    {
++        auto& d = partner->draws[i];
++        if (d.psHash == psHash && d.startIndex == startIndex && d.primCount == primCount &&
++            d.baseVertexIndex == baseVertexIndex && d.occurrence == occurrence)
++        {
++            match = &d;
++            break;
++        }
++    }
++
++    if (match == nullptr)
++    {
++        Coop::g_statUnmatched++;
++        return;
++    }
++
++    uint32_t savedWorld[Coop::WORLD_WORDS];
++    uint32_t savedPalette[Coop::PALETTE_WORDS];
++    memcpy(savedWorld, worldConstants, sizeof(savedWorld));
++    memcpy(savedPalette, paletteConstants, sizeof(savedPalette));
++
++    memcpy(worldConstants, match->world, sizeof(savedWorld));
++    memcpy(paletteConstants, match->palette, sizeof(savedPalette));
++    g_dirtyStates.vertexShaderConstants = true;
++
++    FlushRenderStateForRenderThread();
++    g_commandLists[g_frame]->drawIndexedInstanced(primCount, 1, startIndex, baseVertexIndex, 0);
++
++    memcpy(worldConstants, savedWorld, sizeof(savedWorld));
++    memcpy(paletteConstants, savedPalette, sizeof(savedPalette));
++    g_dirtyStates.vertexShaderConstants = true;
++
++    Coop::g_statReplayed++;
++}
++
+ static void ProcDrawIndexedPrimitive(const RenderCommand& cmd)
+ {
+     const auto& args = cmd.drawIndexedPrimitive;
+@@ -4677,6 +4842,9 @@ static void ProcDrawIndexedPrimitive(const RenderCommand& cmd)
+     FlushRenderStateForRenderThread();
+ 
+     g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, 1, args.startIndex, args.baseVertexIndex, 0);
++
++    if (Coop::IsActive())
++        CoopRecordAndReplay(args.startIndex, args.primCount, args.baseVertexIndex);
+ }
+ 
+ static void DrawPrimitiveUP(GuestDevice* device, uint32_t primitiveType, uint32_t primitiveCount, void* vertexStreamZeroData, uint32_t vertexStreamZeroStride)
+diff --git a/UnleashedRecomp/hid/driver/sdl_hid.cpp b/UnleashedRecomp/hid/driver/sdl_hid.cpp
+index 7623552..88eaeea 100644
+--- a/UnleashedRecomp/hid/driver/sdl_hid.cpp
++++ b/UnleashedRecomp/hid/driver/sdl_hid.cpp
+@@ -6,6 +6,7 @@
+ #include <ui/game_window.h>
+ #include <kernel/xdm.h>
+ #include <app.h>
++#include <coop/coop.h>
+ 
+ #define TRANSLATE_INPUT(S, X) SDL_GameControllerGetButton(controller, S) << FirstBitLow(X)
+ #define VIBRATION_TIMEOUT_MS 5000
+@@ -180,6 +181,42 @@ inline Controller* FindController(int which)
+     return nullptr;
+ }
+ 
++// In co-op, each instance only listens to one controller, picked by its
++// ordinal among the connected controllers (sorted by the order SDL opened them,
++// which is the same in both instances).
++static bool IsCoopController(const Controller* controller)
++{
++    if (!Coop::IsActive())
++        return true;
++
++    if (Coop::g_padIndex < 0 || !controller || !controller->controller)
++        return false;
++
++    std::vector<SDL_JoystickID> ids;
++
++    for (auto& c : g_controllers)
++    {
++        if (c.controller)
++            ids.push_back(c.id);
++    }
++
++    std::sort(ids.begin(), ids.end());
++
++    return size_t(Coop::g_padIndex) < ids.size() && ids[Coop::g_padIndex] == controller->id;
++}
++
++static void LogCoopControllers()
++{
++    if (!Coop::IsActive())
++        return;
++
++    for (auto& c : g_controllers)
++    {
++        if (c.controller)
++            Coop::Log("Controller id %d \"%s\" -> %s", c.id, c.GetControllerName(), IsCoopController(&c) ? "THIS PLAYER" : "other player");
++    }
++}
++
+ static void SetControllerInputDevice(Controller* controller)
+ {
+     g_activeController = controller;
+@@ -233,6 +270,8 @@ int HID_OnSDLEvent(void*, SDL_Event* event)
+                 g_controllers[freeIndex] = controller;
+ 
+                 SetControllerTimeOfDayLED(controller, App::s_isWerehog);
++
++                LogCoopControllers();
+             }
+ 
+             break;
+@@ -245,6 +284,8 @@ int HID_OnSDLEvent(void*, SDL_Event* event)
+             if (controller)
+                 controller->Close();
+ 
++            LogCoopControllers();
++
+             break;
+         }
+ 
+@@ -258,6 +299,9 @@ int HID_OnSDLEvent(void*, SDL_Event* event)
+             if (!controller)
+                 break;
+ 
++            if (!IsCoopController(controller))
++                break;
++
+             if (event->type == SDL_CONTROLLERAXISMOTION)
+             {
+                 if (abs(event->caxis.value) > 8000)
+diff --git a/UnleashedRecomp/hid/hid.cpp b/UnleashedRecomp/hid/hid.cpp
+index 900de32..fb503c1 100644
+--- a/UnleashedRecomp/hid/hid.cpp
++++ b/UnleashedRecomp/hid/hid.cpp
+@@ -1,6 +1,7 @@
+ #include "hid.h"
+ #include <ui/game_window.h>
+ #include <user/config.h>
++#include <coop/coop.h>
+ 
+ hid::EInputDevice hid::g_inputDevice;
+ hid::EInputDevice hid::g_inputDeviceController;
+@@ -19,7 +20,7 @@ void hid::SetProhibitedInputs(uint16_t wButtons, bool leftStick, bool rightStick
+ 
+ bool hid::IsInputAllowed()
+ {
+-    return GameWindow::s_isFocused || Config::AllowBackgroundInput;
++    return GameWindow::s_isFocused || Config::AllowBackgroundInput || Coop::IsActive();
+ }
+ 
+ bool hid::IsInputDeviceController()
+diff --git a/UnleashedRecomp/main.cpp b/UnleashedRecomp/main.cpp
+index bb24176..a6d5191 100644
+--- a/UnleashedRecomp/main.cpp
++++ b/UnleashedRecomp/main.cpp
+@@ -3,6 +3,7 @@
+ #include <cpuid.h>
+ #endif
+ #include <cpu/guest_thread.h>
++#include <coop/coop.h>
+ #include <gpu/video.h>
+ #include <kernel/function.h>
+ #include <kernel/memory.h>
+@@ -232,6 +233,9 @@ int main(int argc, char *argv[])
+         }
+     }
+ 
++    Coop::ParseArgs(argc, argv);
++    Coop::SetupUserPath();
++
+     if (!useDefaultWorkingDirectory)
+     {
+         // Set the current working directory to the executable's path.
+@@ -240,6 +244,7 @@ int main(int argc, char *argv[])
+     }
+ 
+     Config::Load();
++    Coop::ApplyConfigOverrides();
+ 
+     if (forceInstallationCheck)
+     {
+diff --git a/UnleashedRecomp/ui/game_window.cpp b/UnleashedRecomp/ui/game_window.cpp
+index d15aac6..ad6d126 100644
+--- a/UnleashedRecomp/ui/game_window.cpp
++++ b/UnleashedRecomp/ui/game_window.cpp
+@@ -5,6 +5,7 @@
+ #include <os/version.h>
+ #include <app.h>
+ #include <sdl_listener.h>
++#include <coop/coop.h>
+ #include <SDL_syswm.h>
+ 
+ #if _WIN32
+@@ -72,6 +73,9 @@ int Window_OnSDLEvent(void*, SDL_Event* event)
+ 
+                 // Restore original window dimensions on F2.
+                 case SDLK_F2:
++                    if (Coop::IsActive())
++                        break;
++
+                     Config::Fullscreen = GameWindow::SetFullscreen(false);
+                     GameWindow::ResetDimensions();
+                     break;
+@@ -79,7 +83,7 @@ int Window_OnSDLEvent(void*, SDL_Event* event)
+                 // Recentre window on F3.
+                 case SDLK_F3:
+                 {
+-                    if (GameWindow::IsFullscreen())
++                    if (GameWindow::IsFullscreen() || Coop::IsActive())
+                         break;
+ 
+                     GameWindow::SetDimensions(GameWindow::s_width, GameWindow::s_height);
+@@ -187,8 +191,20 @@ void GameWindow::Init(const char* sdlVideoDriver)
+     if (s_x == -1 && s_y == -1)
+         s_x = s_y = SDL_WINDOWPOS_CENTERED;
+ 
+-    if (!IsPositionValid())
++    int coopX, coopY, coopW, coopH;
++    bool coopWindow = Coop::IsActive() && Coop::GetWindowRect(coopX, coopY, coopW, coopH);
++
++    if (coopWindow)
++    {
++        s_x = coopX;
++        s_y = coopY;
++        s_width = coopW;
++        s_height = coopH;
++    }
++    else if (!IsPositionValid())
++    {
+         GameWindow::ResetDimensions();
++    }
+ 
+     s_pWindow = SDL_CreateWindow("Unleashed Recompiled", s_x, s_y, s_width, s_height, GetWindowFlags());
+ 
+@@ -199,7 +215,8 @@ void GameWindow::Init(const char* sdlVideoDriver)
+     SetIcon();
+     SetTitle();
+ 
+-    SDL_SetWindowMinimumSize(s_pWindow, MIN_WIDTH, MIN_HEIGHT);
++    if (!Coop::IsActive())
++        SDL_SetWindowMinimumSize(s_pWindow, MIN_WIDTH, MIN_HEIGHT);
+ 
+     SDL_SysWMinfo info;
+     SDL_VERSION(&info.version);
+@@ -300,6 +317,12 @@ const char* GameWindow::GetTitle()
+ 
+ void GameWindow::SetTitle(const char* title)
+ {
++    if (Coop::IsActive())
++    {
++        SDL_SetWindowTitle(s_pWindow, fmt::format("{} - Player {}", title ? title : GetTitle(), Coop::g_player).c_str());
++        return;
++    }
++
+     SDL_SetWindowTitle(s_pWindow, title ? title : GetTitle());
+ }
+ 
+@@ -426,6 +449,15 @@ void GameWindow::ResetDimensions()
+ 
+ uint32_t GameWindow::GetWindowFlags()
+ {
++    if (Coop::IsActive())
++    {
++        uint32_t coopFlags = SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALWAYS_ON_TOP | SDL_WINDOW_ALLOW_HIGHDPI;
++#ifdef SDL_VULKAN_ENABLED
++        coopFlags |= SDL_WINDOW_VULKAN;
++#endif
++        return coopFlags;
++    }
++
+     uint32_t flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+ 
+     if (Config::WindowState == EWindowState::Maximised)
+diff --git a/UnleashedRecomp/user/config.cpp b/UnleashedRecomp/user/config.cpp
+index bd622b7..0a140be 100644
+--- a/UnleashedRecomp/user/config.cpp
++++ b/UnleashedRecomp/user/config.cpp
+@@ -1,3 +1,4 @@
++#include <coop/coop.h>
+ #include "config.h"
+ #include <os/logger.h>
+ #include <ui/game_window.h>
+@@ -830,6 +831,10 @@ void Config::Load()
+ 
+ void Config::Save()
+ {
++    // Co-op instances run with temporary window/audio overrides that must not leak into the normal config.
++    if (Coop::IsActive())
++        return;
++
+     LOGN("Saving configuration...");
+ 
+     auto userPath = GetUserPath();
+-- 
+2.43.0
+

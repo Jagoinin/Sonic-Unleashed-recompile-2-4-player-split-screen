@@ -1,0 +1,108 @@
+From 828b67acce515cfa5c9b86b3eec5a649dfd871aa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 14 Oct 2026 17:59:50 -0400
+Subject: [PATCH 07/11] Co-op: recognise reconnected controllers; claim
+ controllers strictly in player order
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F71EGeBHHFR9a8J11ZrvYf
+---
+ UnleashedRecomp/coop/coop.cpp | 53 +++++++++++++++++++++++++++++++----
+ 1 file changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/UnleashedRecomp/coop/coop.cpp b/UnleashedRecomp/coop/coop.cpp
+index 4c44185..3529bf7 100644
+--- a/UnleashedRecomp/coop/coop.cpp
++++ b/UnleashedRecomp/coop/coop.cpp
+@@ -257,6 +257,24 @@ namespace Coop
+         local.padPath[PAD_PATH_SIZE - 1] = '\0';
+     }
+ 
++    // Windows gives a Bluetooth controller a new instance suffix each time it
++    // reconnects ("...IG_00#d&2dc69bd&0&0000#{...}"). The part before that
++    // (vendor, product and the controller's own address) stays the same.
++    static std::string PadKey(const std::string& path)
++    {
++        size_t first = path.find('#');
++        if (first == std::string::npos)
++            return path;
++
++        size_t second = path.find('#', first + 1);
++        if (second == std::string::npos)
++            return path;
++
++        std::string key = path.substr(0, second);
++        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return char(tolower(c)); });
++        return key;
++    }
++
+     bool OwnsController(int ordinal, const char* path, bool buttonPressed)
+     {
+         if (!IsActive())
+@@ -266,9 +284,26 @@ namespace Coop
+             return g_padIndex >= 0 && ordinal == g_padIndex;
+ 
+         std::string devicePath = path ? path : "";
++        std::string key = PadKey(devicePath);
+ 
+         if (!g_rememberedPad.empty())
+-            return devicePath == g_rememberedPad;
++        {
++            if (key != PadKey(g_rememberedPad))
++                return false;
++
++            // If an earlier player remembers the same controller, it's theirs.
++            if (g_shared)
++            {
++                SharedLock lock;
++                for (int i = 0; i < LocalIndex(); i++)
++                {
++                    if (IsSlotAlive(i) && PadKey(g_shared->slots[i].padPath) == key)
++                        return false;
++                }
++            }
++
++            return true;
++        }
+ 
+         // Claim mode: nothing remembered for this player yet.
+         if (!buttonPressed || devicePath.empty() || !g_shared)
+@@ -277,16 +312,17 @@ namespace Coop
+         SharedLock lock;
+ 
+         // Claims go in player order, so pressing a button on each controller
+-        // in turn hands them to player 1, 2, 3, 4.
+-        for (int i = 0; i < LocalIndex(); i++)
++        // in turn hands them to player 1, 2, 3, 4. Wait for earlier players to
++        // start and pick theirs first.
++        for (int i = 0; i < LocalIndex() && i < g_playerCount; i++)
+         {
+-            if (IsSlotAlive(i) && g_shared->slots[i].padPath[0] == '\0')
++            if (!IsSlotAlive(i) || g_shared->slots[i].padPath[0] == '\0')
+                 return false;
+         }
+ 
+         for (int i = 0; i < MAX_PLAYERS; i++)
+         {
+-            if (i != LocalIndex() && IsSlotAlive(i) && devicePath == g_shared->slots[i].padPath)
++            if (i != LocalIndex() && IsSlotAlive(i) && PadKey(g_shared->slots[i].padPath) == key)
+                 return false;
+         }
+ 
+@@ -703,7 +739,12 @@ namespace Coop
+         EnsureShared();
+         SetupCharacter();
+ 
+-        if (!g_padForced)
++        if (g_padForced)
++        {
++            SharedLock lock;
++            PublishClaim(fmt::format("<--pad {}>", g_padIndex));
++        }
++        else
+         {
+             auto pads = ReadPadsIni();
+             auto it = pads.find(g_player);
+-- 
+2.43.0
+
